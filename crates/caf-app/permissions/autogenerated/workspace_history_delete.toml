@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-workspace-history-delete"
+description = "Enables the workspace_history_delete command without any pre-configured scope."
+commands.allow = ["workspace_history_delete"]
+
+[[permission]]
+identifier = "deny-workspace-history-delete"
+description = "Denies the workspace_history_delete command without any pre-configured scope."
+commands.deny = ["workspace_history_delete"]

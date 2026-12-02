@@ -6,8 +6,9 @@ import type { Collection } from '$lib/generated/workspace/Collection';
 import type { Environment } from '$lib/generated/workspace/Environment';
 import type { Variable } from '$lib/generated/workspace/Variable';
 import type { StoredTab } from '$lib/generated/workspace/StoredTab';
+import type { HistoryEntry } from '$lib/generated/workspace/HistoryEntry';
 
-export type { WorkspaceSnapshot, Collection, Environment, Variable, StoredTab };
+export type { WorkspaceSnapshot, Collection, Environment, Variable, StoredTab, HistoryEntry };
 
 export class WorkspaceError extends Error {
   constructor(message: string) {
@@ -50,3 +51,9 @@ export const workspaceSaveGlobals = (variables: Variable[]): Promise<void> => gu
 export const workspaceSetActiveEnvironment = (id: string | null): Promise<void> => guarded(() => invoke<void>('workspace_set_active_environment', { id }));
 export const workspaceSaveTabs = (tabs: StoredTab[], activeId: string | null): Promise<void> => guarded(() => invoke<void>('workspace_save_tabs', { tabs, activeId }));
 export const workspaceMarkSeeded = (): Promise<void> => guarded(() => invoke<void>('workspace_mark_seeded'));
+
+// History. Masking happens in Rust: `workspaceHistoryAdd` returns the entry exactly as stored (masked).
+export const workspaceHistoryList = (limit: number | null = null): Promise<HistoryEntry[]> => guarded(() => invoke<HistoryEntry[]>('workspace_history_list', { limit }));
+export const workspaceHistoryAdd = (entry: HistoryEntry): Promise<HistoryEntry> => guarded(() => invoke<HistoryEntry>('workspace_history_add', { entry }));
+export const workspaceHistoryDelete = (id: string): Promise<void> => guarded(() => invoke<void>('workspace_history_delete', { id }));
+export const workspaceHistoryClear = (): Promise<void> => guarded(() => invoke<void>('workspace_history_clear'));

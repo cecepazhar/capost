@@ -33,6 +33,7 @@ pub mod db;
 pub mod dual_split;
 pub mod error;
 pub mod feedback;
+pub mod history;
 pub mod http;
 pub mod http_engine;
 pub mod keyring;

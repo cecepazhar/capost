@@ -70,6 +70,8 @@ fn generated_workspace_ts_matches_rust_types() {
     assert_in_sync_dir::<Collection>("workspace");
     assert_in_sync_dir::<StoredTab>("workspace");
     assert_in_sync_dir::<WorkspaceSnapshot>("workspace");
+    assert_in_sync_dir::<caf_core::history::HistoryEntry>("workspace");
+    assert_in_sync_dir::<caf_core::history::HistoryResponse>("workspace");
 }
 
 #[test]
@@ -101,6 +103,10 @@ fn workspace_wrapper_uses_generated_types_and_the_store_has_no_domain_localstora
         "workspace_set_active_environment",
         "workspace_save_tabs",
         "workspace_mark_seeded",
+        "workspace_history_list",
+        "workspace_history_add",
+        "workspace_history_delete",
+        "workspace_history_clear",
     ] {
         assert!(
             ws.contains(&format!("'{cmd}'")),

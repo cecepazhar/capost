@@ -75,6 +75,10 @@ const COMMANDS: &[&str] = &[
     "workspace_set_active_environment",
     "workspace_save_tabs",
     "workspace_mark_seeded",
+    "workspace_history_list",
+    "workspace_history_add",
+    "workspace_history_delete",
+    "workspace_history_clear",
     // Domain Storage
     "list_requests",
     "save_request",

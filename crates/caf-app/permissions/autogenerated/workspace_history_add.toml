@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-workspace-history-add"
+description = "Enables the workspace_history_add command without any pre-configured scope."
+commands.allow = ["workspace_history_add"]
+
+[[permission]]
+identifier = "deny-workspace-history-add"
+description = "Denies the workspace_history_add command without any pre-configured scope."
+commands.deny = ["workspace_history_add"]

@@ -386,6 +386,31 @@ pub async fn workspace_mark_seeded() -> Result<(), CafError> {
     run_blocking(caf_core::workspace::db_mark_seeded).await
 }
 
+// Request history — masking happens inside caf_core::history::add_history (P0-1c)
+#[tauri::command]
+pub async fn workspace_history_list(
+    limit: Option<i64>,
+) -> Result<Vec<caf_core::history::HistoryEntry>, CafError> {
+    run_blocking(move || caf_core::history::db_list_history(limit)).await
+}
+
+#[tauri::command]
+pub async fn workspace_history_add(
+    entry: caf_core::history::HistoryEntry,
+) -> Result<caf_core::history::HistoryEntry, CafError> {
+    run_blocking(move || caf_core::history::db_add_history(&entry)).await
+}
+
+#[tauri::command]
+pub async fn workspace_history_delete(id: String) -> Result<(), CafError> {
+    run_blocking(move || caf_core::history::db_delete_history(&id)).await
+}
+
+#[tauri::command]
+pub async fn workspace_history_clear() -> Result<(), CafError> {
+    run_blocking(caf_core::history::db_clear_history).await
+}
+
 // Domain Storage Commands
 #[tauri::command]
 pub async fn list_requests(

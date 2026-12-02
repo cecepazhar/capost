@@ -111,4 +111,76 @@ describe('workbench store persistence (IPC)', () => {
     expect(wb.activeTab.id).toBe('t2');
     expect(wb.tabs.every((t) => t.response === null)).toBe(true);
   });
+
+  describe('history', () => {
+    const builtOk = { method: 'GET', url: 'https://x.test/a', headers: [], body: { type: 'none' }, digest: null };
+    const respOk = { status: 200, statusText: 'OK', headers: { 'set-cookie': 'sid=abc123456' }, body: '{"access_token":"tok-abcdef"}', elapsedMs: 5, sizeBytes: 30, url: 'https://x.test/a' };
+
+    function backendWithHistory(initial: unknown[] = []) {
+      ipc.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+        switch (cmd) {
+          case 'workspace_load':
+            return emptySnapshot;
+          case 'workspace_history_list':
+            return initial;
+          case 'http_preview_request':
+            return builtOk;
+          case 'http_send_request':
+            return respOk;
+          case 'workspace_history_add': {
+            // stand-in for Rust: returns the entry "as stored" (here visibly different so the swap is provable)
+            const e = args.entry as { response: { body: string } };
+            return { ...e, url: 'https://x.test/a?stored=masked', response: { ...e.response, body: '[masked-by-rust]' } };
+          }
+          default:
+            return undefined;
+        }
+      });
+    }
+
+    it('loads persisted history at start-up', async () => {
+      backendWithHistory([{ id: 'h1', timestamp: 1, method: 'GET', url: 'https://old.test', status: 200, statusText: 'OK', elapsedMs: 1, sizeBytes: 1, request: { id: 'r', name: 'n', method: 'GET', url: 'https://old.test', params: [], headers: [], auth: {}, body: {} }, response: null }]);
+      const wb = await freshStore();
+      expect(wb.history.map((h) => h.id)).toEqual(['h1']);
+      expect(wb.history[0].response).toBeUndefined(); // Rust null -> absent
+    });
+
+    it('sending stores the entry through IPC and the cache keeps only what Rust returned (masked)', async () => {
+      backendWithHistory();
+      const wb = await freshStore();
+      wb.activeTab.request.url = 'https://x.test/a';
+      await wb.send();
+      await vi.advanceTimersByTimeAsync(50);
+      const added = calls('workspace_history_add');
+      expect(added).toHaveLength(1);
+      expect(wb.history).toHaveLength(1);
+      expect(wb.history[0].url).toBe('https://x.test/a?stored=masked');
+      expect(wb.history[0].response?.body).toBe('[masked-by-rust]');
+      expect(localStorage.getItem('capost_history_v1')).toBeNull();
+    });
+
+    it('delete and clear go through IPC', async () => {
+      backendWithHistory();
+      const wb = await freshStore();
+      wb.activeTab.request.url = 'https://x.test/a';
+      await wb.send();
+      await vi.advanceTimersByTimeAsync(50);
+      const id = wb.history[0].id;
+      wb.deleteHistoryEntry(id);
+      wb.clearHistory();
+      expect(calls('workspace_history_delete').map((c) => (c[1] as { id: string }).id)).toEqual([id]);
+      expect(calls('workspace_history_clear')).toHaveLength(1);
+      expect(wb.history).toHaveLength(0);
+    });
+
+    it('nothing is persisted when the workspace failed to load', async () => {
+      backend(emptySnapshot, true);
+      const wb = await freshStore();
+      ipc.mockImplementation(async (cmd: string) => (cmd === 'http_preview_request' ? builtOk : cmd === 'http_send_request' ? respOk : undefined));
+      wb.activeTab.request.url = 'https://x.test/a';
+      await wb.send();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(calls('workspace_history_add')).toHaveLength(0);
+    });
+  });
 });

@@ -379,7 +379,7 @@ let activeTabId = $state<string>(bootTab.id);
 let collections = $state<CollectionItem[]>([]);
 let environments = $state<EnvironmentItem[]>([]);
 let activeEnvironmentId = $state<string | null>(null);
-/** In-memory only until P0-1c (history masking) lands; never written to localStorage. */
+/** Persisted in the encrypted store; Rust masks every entry before it is written (and returns the masked copy). */
 let history = $state<HistoryEntry[]>([]);
 let globals = $state<EnvironmentVariable[]>([]);
 let settings = $state<WorkbenchSettings>({
@@ -427,8 +427,31 @@ const persistTabs = scheduleSave;
 const persistCollections = scheduleSave;
 const persistEnvs = scheduleSave;
 const persistGlobals = scheduleSave;
-/** History is memory-only for now (see `history`). */
-const persistHistory = () => {};
+
+let lastHistoryToast = 0;
+function historyFailed(what: string, e: unknown) {
+  const msg = e instanceof Error ? e.message : String(e);
+  console.error(`[workbench] history ${what} failed:`, e);
+  if (Date.now() - lastHistoryToast > 10_000) {
+    lastHistoryToast = Date.now();
+    showToast(`Could not ${what} history: ${msg}`, 'error');
+  }
+}
+
+/** Store one entry (masked in Rust) and swap the cached copy for what was actually stored. */
+async function persistHistoryEntry(entry: HistoryEntry) {
+  if (!persistEnabled) return; // plain-browser preview or failed load: nothing is persisted anywhere
+  try {
+    const stored = wsApi.stripNulls(await wsApi.workspaceHistoryAdd(entry as unknown as wsApi.HistoryEntry)) as unknown as HistoryEntry;
+    const i = history.findIndex((h) => h.id === entry.id);
+    if (i >= 0) history[i] = stored;
+    // the store keeps the newest entries only
+    const keep = new Set(history.slice(0, HISTORY_LIMIT).map((h) => h.id));
+    if (history.length > keep.size) history = history.filter((h) => keep.has(h.id));
+  } catch (e) {
+    historyFailed('save', e);
+  }
+}
 
 function snap(v: unknown): string {
   return JSON.stringify(v);
@@ -530,6 +553,11 @@ async function hydrate() {
     savedSnapshots.set('globals', snap(globals));
     savedSnapshots.set('activeEnv', snap(activeEnvironmentId));
     persistEnabled = true;
+    try {
+      history = (await wsApi.workspaceHistoryList(HISTORY_LIMIT)).map((h) => wsApi.stripNulls(h) as unknown as HistoryEntry);
+    } catch (e) {
+      historyFailed('load', e); // non-fatal: the rest of the workspace is usable
+    }
 
     // First run: offer the sample collection once (not when legacy data still has to be migrated).
     if (!snapshot.seeded && !hasLegacyDomainData() && collections.length === 0 && environments.length === 0) {
@@ -1807,11 +1835,11 @@ export function getWorkbench() {
 
     clearHistory() {
       history = [];
-      persistHistory();
+      if (persistEnabled) wsApi.workspaceHistoryClear().catch((e) => historyFailed('clear', e));
     },
     deleteHistoryEntry(id: string) {
       history = history.filter((h) => h.id !== id);
-      persistHistory();
+      if (persistEnabled) wsApi.workspaceHistoryDelete(id).catch((e) => historyFailed('delete', e));
     },
 
     // ----- import -----
@@ -2084,7 +2112,7 @@ export function getWorkbench() {
       tab.report = result.report;
       persistTabs();
 
-      history.unshift({
+      const entry: HistoryEntry = {
         id: uid(),
         timestamp: result.response.timestamp,
         method: snapshot.method,
@@ -2095,9 +2123,10 @@ export function getWorkbench() {
         sizeBytes: result.response.sizeBytes,
         request: snapshot,
         response: slimResponse(result.response)
-      });
+      };
+      history.unshift(entry);
       if (history.length > HISTORY_LIMIT) history.length = HISTORY_LIMIT;
-      persistHistory();
+      void persistHistoryEntry(entry);
       return result.response;
     },
 

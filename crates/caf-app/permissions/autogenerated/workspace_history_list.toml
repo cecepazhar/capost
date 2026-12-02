@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-workspace-history-list"
+description = "Enables the workspace_history_list command without any pre-configured scope."
+commands.allow = ["workspace_history_list"]
+
+[[permission]]
+identifier = "deny-workspace-history-list"
+description = "Denies the workspace_history_list command without any pre-configured scope."
+commands.deny = ["workspace_history_list"]

@@ -316,6 +316,26 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
         policy: Policy::Session,
         returns_list: false,
     },
+    CommandPolicy {
+        name: "workspace_history_list",
+        policy: Policy::Session,
+        returns_list: true,
+    },
+    CommandPolicy {
+        name: "workspace_history_add",
+        policy: Policy::Session,
+        returns_list: false,
+    },
+    CommandPolicy {
+        name: "workspace_history_delete",
+        policy: Policy::Session,
+        returns_list: false,
+    },
+    CommandPolicy {
+        name: "workspace_history_clear",
+        policy: Policy::Session,
+        returns_list: false,
+    },
     // Domain Storage
     CommandPolicy {
         name: "list_requests",
