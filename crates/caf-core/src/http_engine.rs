@@ -1006,10 +1006,42 @@ async fn dispatch(
     })
 }
 
+/// Names of `{{vars}}` still present in `text` after interpolation.
+fn unresolved_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("{{") {
+        let Some((inner, tail)) = after.split_once("}}") else {
+            break;
+        };
+        if !inner.is_empty()
+            && !inner.contains(['{', '}'])
+            && !out.contains(&inner.trim().to_string())
+        {
+            out.push(inner.trim().to_string());
+        }
+        rest = tail;
+    }
+    out
+}
+
 async fn send_built(
     built: BuiltRequest,
     settings: HttpSettings,
 ) -> Result<HttpResponse, HttpError> {
+    let missing = unresolved_names(&built.url);
+    if !missing.is_empty() {
+        return Err(HttpError::InvalidUrl {
+            message: format!(
+                "URL contains unresolved variable(s): {} — define them in the active environment/collection",
+                missing
+                    .iter()
+                    .map(|n| format!("{{{{{n}}}}}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+    }
     match reqwest::Url::parse(&built.url) {
         Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {}
         Ok(u) => {

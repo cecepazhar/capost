@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { getWorkbench } from '$lib/stores/workbench.svelte';
+  import { getWorkbench, uid } from '$lib/stores/workbench.svelte';
   import { isPro } from '$lib/stores/billing.svelte';
   import { proGate } from '$lib/stores/proGate.svelte';
   import { showToast } from '$lib/stores/uiNotifications.svelte';
   import PageHead from '$lib/components/page/PageHead.svelte';
   import { methodText, methodShort, statusTone } from '$lib/ui/http';
+  import { classifyRun, OUTCOME_LABEL, type RunOutcome } from '$lib/runner/outcome';
 
   const wb = getWorkbench();
   let selectedCollectionId = $state<string>(wb.collections[0]?.id || '');
@@ -21,14 +22,17 @@
     requestName: string;
     method: string;
     status: number;
+    /** Engine-measured request time (not wall time of scripts + IPC). */
     latencyMs: number;
-    passed: boolean;
+    outcome: RunOutcome;
     testsPassed: number;
     testsTotal: number;
     error?: string;
   }
 
   let results = $state<RunResult[]>([]);
+  let stopped = false;
+  let currentRequestId: string | null = null;
 
   const selectedCollection = $derived(wb.collections.find((c) => c.id === selectedCollectionId) || null);
   const FREE_MSG =
@@ -58,56 +62,52 @@
     completedSteps = 0;
     totalSteps = iterations * selectedCollection.requests.length;
 
-    for (let i = 1; i <= iterations; i++) {
+    stopped = false;
+    outer: for (let i = 1; i <= iterations; i++) {
       currentIteration = i;
       for (const req of selectedCollection.requests) {
-        if (!isRunning) break;
-        const start = performance.now();
-        let status = 0;
-        let passed = false;
-        let testsPassed = 0;
-        let testsTotal = 0;
-        let error: string | undefined;
+        if (stopped) break outer;
+        const requestId = uid();
+        currentRequestId = requestId;
+        let step: Omit<RunResult, 'iteration' | 'requestName' | 'method'>;
         try {
-          const r = await wb.runRequest(req, selectedCollection.id, i - 1);
-          status = r.response.status;
-          error = r.response.error ?? r.report.errors[0]?.message;
-          const counted = r.report.tests.filter((x) => !x.skipped);
-          testsTotal = counted.length;
-          testsPassed = counted.filter((x) => x.passed).length;
-          // Postman semantics: tests decide pass/fail; without tests, fall back to HTTP status.
-          passed = !r.response.error && r.report.errors.length === 0 && (testsTotal ? testsPassed === testsTotal : status > 0 && status < 400);
-        } catch (e: any) {
-          error = e?.message ?? String(e);
+          const r = await wb.runRequest(req, selectedCollection.id, i - 1, requestId);
+          const c = classifyRun({ response: r.response, tests: r.report.tests, scriptErrors: r.report.errors });
+          step = { status: r.response.status, latencyMs: r.response.elapsedMs, ...c };
+        } catch (e: unknown) {
+          if (wb.isCancelled(e)) break outer;
+          // Real failure of the runner step itself: show it, never fabricate a status.
+          step = { status: 0, latencyMs: 0, outcome: 'error', testsPassed: 0, testsTotal: 0, error: e instanceof Error ? e.message : String(e) };
+        } finally {
+          currentRequestId = null;
         }
         results.push({
           iteration: i,
           requestName: [...(req.folder ?? []), req.name || 'Request'].join(' / '),
           method: req.method,
-          status,
-          latencyMs: Math.round(performance.now() - start),
-          passed,
-          testsPassed,
-          testsTotal,
-          error
+          ...step
         });
         completedSteps++;
         if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
       }
     }
     isRunning = false;
-    showToast(`Runner selesai: ${completedSteps} request dieksekusi`, 'success');
+    const summary = `${passedCount} passed · ${failedCount} failed · ${noAssertionsCount} no assertions`;
+    if (stopped) showToast(`Runner stopped after ${completedSteps}/${totalSteps} requests (${summary})`, 'info');
+    else showToast(`Runner finished: ${summary}`, failedCount ? 'error' : 'info');
   }
 
   function stopRunner() {
-    isRunning = false;
-    showToast('Runner dihentikan oleh pengguna', 'info');
+    stopped = true;
+    // Abort the request that is on the wire right now, not just the loop.
+    if (currentRequestId) wb.cancelRequest(currentRequestId).catch((e) => console.warn('[runner] cancel failed:', e));
   }
 
-  const passedCount = $derived(results.filter((r) => r.passed).length);
-  const failedCount = $derived(results.filter((r) => !r.passed).length);
+  const passedCount = $derived(results.filter((r) => r.outcome === 'passed').length);
+  const failedCount = $derived(results.filter((r) => r.outcome === 'failed' || r.outcome === 'error').length);
+  const noAssertionsCount = $derived(results.filter((r) => r.outcome === 'noAssertions').length);
   const avgLatency = $derived(results.length ? Math.round(results.reduce((acc, r) => acc + r.latencyMs, 0) / results.length) : 0);
-  const shown = $derived(onlyFailed ? results.filter((r) => !r.passed) : results);
+  const shown = $derived(onlyFailed ? results.filter((r) => r.outcome === 'failed' || r.outcome === 'error') : results);
   const pct = $derived(totalSteps ? Math.round((completedSteps / totalSteps) * 100) : 0);
 </script>
 
@@ -186,11 +186,12 @@
           <p class="cp-muted max-w-sm">Requests run in order with their pre-request scripts and tests. Variables set by one request are available to the next.</p>
         </div>
       {:else}
-        <div class="shrink-0 grid grid-cols-4 border-b border-neutral-200 dark:border-neutral-800 divide-x divide-neutral-200 dark:divide-neutral-800">
+        <div class="shrink-0 grid grid-cols-5 border-b border-neutral-200 dark:border-neutral-800 divide-x divide-neutral-200 dark:divide-neutral-800">
           {#each [
             { k: 'Executed', v: `${completedSteps}/${totalSteps}`, cls: '' },
             { k: 'Passed', v: String(passedCount), cls: 'text-emerald-600 dark:text-emerald-400' },
             { k: 'Failed', v: String(failedCount), cls: failedCount ? 'text-rose-600 dark:text-rose-400' : '' },
+            { k: 'No assertions', v: String(noAssertionsCount), cls: noAssertionsCount ? 'text-amber-600 dark:text-amber-400' : '' },
             { k: 'Avg latency', v: `${avgLatency} ms`, cls: '' }
           ] as s (s.k)}
             <div class="px-5 py-3">
@@ -218,7 +219,7 @@
                 <th class="w-20">Status</th>
                 <th class="w-24 text-right">Latency</th>
                 <th class="w-20 text-right">Tests</th>
-                <th class="w-20 text-right">Result</th>
+                <th class="w-32 text-right">Result</th>
               </tr>
             </thead>
             <tbody>
@@ -236,7 +237,14 @@
                     {r.testsTotal ? `${r.testsPassed}/${r.testsTotal}` : '—'}
                   </td>
                   <td class="text-right">
-                    <span class="cp-pill font-sans {r.passed ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400' : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'}">{r.passed ? 'PASS' : 'FAIL'}</span>
+                    <span
+                      class="cp-pill font-sans {r.outcome === 'passed'
+                        ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                        : r.outcome === 'noAssertions'
+                          ? 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                          : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'}"
+                      title={r.outcome === 'noAssertions' ? 'This request has no tests, so only its HTTP status is reported.' : undefined}>{OUTCOME_LABEL[r.outcome]}</span
+                    >
                   </td>
                 </tr>
               {/each}

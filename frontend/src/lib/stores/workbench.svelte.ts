@@ -1911,8 +1911,18 @@ export function getWorkbench() {
     },
 
     /** Run a collection request headlessly (Runner): scripts, variables and auth included. */
-    async runRequest(req: WorkbenchRequest, collectionId: string | null, iteration = 0): Promise<ExecuteResult> {
-      return executeRequest(req, collectionId, { iteration });
+    async runRequest(req: WorkbenchRequest, collectionId: string | null, iteration = 0, requestId?: string): Promise<ExecuteResult> {
+      return executeRequest(req, collectionId, { iteration, requestId });
+    },
+
+    /** Abort an in-flight request in the engine (e.g. the Runner's Stop button). */
+    async cancelRequest(requestId: string): Promise<boolean> {
+      return cancelHttpRequest(requestId);
+    },
+
+    /** True for the error `runRequest` throws when its request was cancelled. */
+    isCancelled(e: unknown): boolean {
+      return e instanceof CancelledError;
     },
 
     /** Legacy alias. */
