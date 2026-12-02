@@ -2,7 +2,7 @@ use super::*;
 use axum::{
     Json, Router,
     body::to_bytes,
-    extract::{Path, Request},
+    extract::{Multipart, Path, Request},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{any, get},
@@ -77,6 +77,41 @@ async fn status(Path(code): Path<u16>) -> impl IntoResponse {
     )
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Reports every multipart part the server really received (name, filename, type, size, sha256).
+async fn upload(mut mp: Multipart) -> Json<Value> {
+    let mut parts = Vec::new();
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().unwrap_or_default().to_string();
+        let filename = field.file_name().map(str::to_string);
+        let content_type = field.content_type().map(str::to_string);
+        let bytes = field.bytes().await.unwrap_or_default();
+        parts.push(json!({
+            "name": name,
+            "filename": filename,
+            "contentType": content_type,
+            "len": bytes.len(),
+            "sha256": sha256_hex(&bytes),
+        }));
+    }
+    Json(json!({ "parts": parts }))
+}
+
+/// Reports the raw request body size/hash and Content-Length header.
+async fn hash_body(req: Request) -> Json<Value> {
+    let (parts, body) = req.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    Json(json!({
+        "len": bytes.len(),
+        "sha256": sha256_hex(&bytes),
+        "contentLength": parts.headers.get("content-length").and_then(|v| v.to_str().ok()),
+        "transferEncoding": parts.headers.get("transfer-encoding").and_then(|v| v.to_str().ok()),
+    }))
+}
+
 async fn slow() -> &'static str {
     tokio::time::sleep(Duration::from_secs(10)).await;
     "late"
@@ -98,8 +133,12 @@ async fn serve() -> String {
     let app = Router::new()
         .route("/echo", any(echo))
         .route("/status/{code}", get(status))
+        .route("/upload", any(upload))
+        .route("/hash", any(hash_body))
         .route("/slow", get(slow))
-        .route("/digest", get(digest_endpoint));
+        .route("/digest", get(digest_endpoint))
+        // axum caps bodies at 2 MB by default; the upload tests send larger files
+        .layer(axum::extract::DefaultBodyLimit::disable());
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -659,4 +698,156 @@ async fn net_missing_body_file_is_typed_file_error() {
         matches!(err, HttpError::File { ref message } if message.contains("/definitely/not/here.bin")),
         "{err:?}"
     );
+}
+
+/// Deterministic, non-UTF-8 pseudo-random bytes (includes NULs and 0xFF) so text-lossy paths would corrupt it.
+fn binary_fixture(len: usize) -> Vec<u8> {
+    let mut x: u32 = 0x1234_5678;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x & 0xFF) as u8
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn net_multipart_file_part_arrives_with_filename_and_identical_bytes() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("report final (v2).bin");
+    let data = binary_fixture(3 * 1024 * 1024 + 17);
+    std::fs::write(&path, &data).expect("write");
+
+    let mut r = req("POST", &format!("{base}/upload"));
+    r.body = HttpBody::Multipart {
+        parts: vec![
+            MultipartPart {
+                name: "title".into(),
+                kind: PartKind::Text {
+                    value: "q3 {{who}}".into(),
+                },
+                content_type: None,
+                enabled: true,
+            },
+            MultipartPart {
+                name: "document".into(),
+                kind: PartKind::File {
+                    path: path.to_string_lossy().into_owned(),
+                },
+                content_type: Some("application/x-capost-test".into()),
+                enabled: true,
+            },
+        ],
+    };
+    let resp = send_request(send_input(
+        r,
+        HashMap::from([("who".to_string(), "team".to_string())]),
+    ))
+    .await
+    .expect("upload");
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let v: Value = serde_json::from_str(&resp.body).expect("json");
+    let parts = v["parts"].as_array().expect("parts");
+    assert_eq!(parts.len(), 2);
+
+    assert_eq!(parts[0]["name"], "title");
+    assert!(parts[0]["filename"].is_null());
+    assert_eq!(parts[0]["sha256"], sha256_hex(b"q3 team"));
+
+    assert_eq!(parts[1]["name"], "document");
+    assert_eq!(parts[1]["filename"], "report final (v2).bin");
+    assert_eq!(parts[1]["contentType"], "application/x-capost-test");
+    assert_eq!(parts[1]["len"], data.len());
+    assert_eq!(
+        parts[1]["sha256"],
+        sha256_hex(&data),
+        "uploaded bytes differ from the file on disk"
+    );
+}
+
+#[tokio::test]
+async fn net_multipart_two_files_and_disabled_row() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let (pa, pb) = (dir.path().join("a.png"), dir.path().join("b.txt"));
+    let (da, db) = (binary_fixture(1000), b"hello\n".to_vec());
+    std::fs::write(&pa, &da).expect("write");
+    std::fs::write(&pb, &db).expect("write");
+    let file = |name: &str, p: &std::path::Path, enabled: bool| MultipartPart {
+        name: name.into(),
+        kind: PartKind::File {
+            path: p.to_string_lossy().into_owned(),
+        },
+        content_type: None,
+        enabled,
+    };
+    let mut r = req("POST", &format!("{base}/upload"));
+    r.body = HttpBody::Multipart {
+        parts: vec![
+            file("img", &pa, true),
+            file("note", &pb, true),
+            file("off", &pb, false),
+        ],
+    };
+    let resp = send_request(send_input(r, no_vars()))
+        .await
+        .expect("upload");
+    let v: Value = serde_json::from_str(&resp.body).expect("json");
+    let parts = v["parts"].as_array().expect("parts");
+    assert_eq!(parts.len(), 2, "disabled row must not be sent");
+    assert_eq!(parts[0]["filename"], "a.png");
+    assert_eq!(parts[0]["sha256"], sha256_hex(&da));
+    assert_eq!(parts[1]["filename"], "b.txt");
+    assert_eq!(parts[1]["sha256"], sha256_hex(&db));
+}
+
+#[tokio::test]
+async fn net_binary_body_is_streamed_with_exact_content_length_and_hash() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("blob.bin");
+    let data = binary_fixture(8 * 1024 * 1024 + 3);
+    std::fs::write(&path, &data).expect("write");
+    let mut r = req("PUT", &format!("{base}/hash"));
+    r.body = HttpBody::Binary {
+        path: path.to_string_lossy().into_owned(),
+    };
+    let resp = send_request(send_input(r, no_vars())).await.expect("send");
+    let v: Value = serde_json::from_str(&resp.body).expect("json");
+    assert_eq!(v["len"], data.len());
+    assert_eq!(v["sha256"], sha256_hex(&data));
+    assert_eq!(v["contentLength"], data.len().to_string());
+    assert!(
+        v["transferEncoding"].is_null(),
+        "must not fall back to chunked"
+    );
+}
+
+#[tokio::test]
+async fn net_multipart_missing_or_directory_file_is_typed_file_error() {
+    let base = serve().await;
+    let dir = tempfile::tempdir().expect("tmp");
+    for bad in [dir.path().join("nope.bin"), dir.path().to_path_buf()] {
+        let mut r = req("POST", &format!("{base}/upload"));
+        r.body = HttpBody::Multipart {
+            parts: vec![MultipartPart {
+                name: "f".into(),
+                kind: PartKind::File {
+                    path: bad.to_string_lossy().into_owned(),
+                },
+                content_type: None,
+                enabled: true,
+            }],
+        };
+        let err = send_request(send_input(r, no_vars()))
+            .await
+            .expect_err("file error");
+        assert!(
+            matches!(err, HttpError::File { ref message } if message.contains("'f'")),
+            "{err:?}"
+        );
+    }
 }

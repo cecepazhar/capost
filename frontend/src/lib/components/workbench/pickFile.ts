@@ -1,13 +1,13 @@
-/** Native file picker (Tauri). Returns an absolute path, or null when cancelled/unavailable. */
+/**
+ * Native file picker (Tauri dialog plugin). Returns an absolute path, or null when the user cancels
+ * or when running outside the desktop app. Real dialog/IPC failures are thrown, not swallowed.
+ */
 export async function pickFile(title = 'Choose file'): Promise<string | null> {
-  try {
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const res = await open({ multiple: false, directory: false, title });
-    if (!res) return null;
-    return Array.isArray(res) ? (res[0] ?? null) : String(res);
-  } catch {
-    return null;
-  }
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return null;
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const res = await open({ multiple: false, directory: false, title });
+  if (!res) return null;
+  return Array.isArray(res) ? (res[0] ?? null) : String(res);
 }
 
 const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;

@@ -882,18 +882,19 @@ fn file_name_of(path: &str) -> String {
         .unwrap_or_else(|| "file".to_string())
 }
 
-async fn read_file(path: &str, what: &str) -> Result<Vec<u8>, HttpError> {
-    let p = path.to_string();
-    let joined = tokio::task::spawn_blocking(move || std::fs::read(&p)).await;
-    match joined {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(e)) => Err(HttpError::File {
-            message: format!("Cannot read {what} '{path}': {e}"),
-        }),
-        Err(e) => Err(HttpError::File {
-            message: format!("Cannot read {what} '{path}': {e}"),
-        }),
+/// Open a local file for streaming. Returns the body (read lazily from disk, never fully in memory)
+/// and its exact length so the request carries a real `Content-Length`.
+async fn open_file_body(path: &str, what: &str) -> Result<(reqwest::Body, u64), HttpError> {
+    let fail = |e: &dyn std::fmt::Display| HttpError::File {
+        message: format!("Cannot read {what} '{path}': {e}"),
+    };
+    let file = tokio::fs::File::open(path).await.map_err(|e| fail(&e))?;
+    let meta = file.metadata().await.map_err(|e| fail(&e))?;
+    if !meta.is_file() {
+        return Err(fail(&"not a regular file"));
     }
+    let stream = tokio_util::io::ReaderStream::new(file);
+    Ok((reqwest::Body::wrap_stream(stream), meta.len()))
 }
 
 async fn to_reqwest(
@@ -931,16 +932,20 @@ async fn to_reqwest(
     match &built.body {
         BuiltBody::None => {}
         BuiltBody::Text { content } => rb = rb.body(content.clone()),
-        BuiltBody::File { path } => rb = rb.body(read_file(path, "body file").await?),
+        BuiltBody::File { path } => {
+            let (body, len) = open_file_body(path, "body file").await?;
+            rb = rb.header(reqwest::header::CONTENT_LENGTH, len).body(body);
+        }
         BuiltBody::Multipart { parts } => {
             let mut form = reqwest::multipart::Form::new();
             for p in parts {
                 let mut part = match &p.kind {
                     PartKind::Text { value } => reqwest::multipart::Part::text(value.clone()),
                     PartKind::File { path } => {
-                        let bytes =
-                            read_file(path, &format!("file for field '{}'", p.name)).await?;
-                        reqwest::multipart::Part::bytes(bytes).file_name(file_name_of(path))
+                        let (body, len) =
+                            open_file_body(path, &format!("file for field '{}'", p.name)).await?;
+                        reqwest::multipart::Part::stream_with_length(body, len)
+                            .file_name(file_name_of(path))
                     }
                 };
                 if let Some(ct) = p.content_type.as_deref() {

@@ -71,12 +71,16 @@
   }
 
   async function chooseFile(r: ParamRow) {
-    const p = await pickFile();
-    if (p) {
-      r.src = p;
-      onchange();
-    } else if (!('__TAURI_INTERNALS__' in window)) {
-      showToast('File upload is only available in the desktop app', 'info');
+    try {
+      const p = await pickFile();
+      if (p) {
+        r.src = p;
+        onchange();
+      } else if (!('__TAURI_INTERNALS__' in window)) {
+        showToast('File upload is only available in the desktop app', 'info');
+      }
+    } catch (e) {
+      showToast(`File picker failed: ${e instanceof Error ? e.message : String(e)}`, 'error');
     }
   }
 

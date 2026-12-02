@@ -1157,10 +1157,14 @@
                 <button
                   class="flex items-center gap-3 p-4 rounded-lg border-2 border-dashed border-neutral-300 dark:border-neutral-700 hover:border-brand-500/60 transition-colors text-left"
                   onclick={async () => {
-                    const p = await pickFile('Choose body file');
-                    if (p) {
-                      req.body.binaryPath = p;
-                      changed();
+                    try {
+                      const p = await pickFile('Choose body file');
+                      if (p) {
+                        req.body.binaryPath = p;
+                        changed();
+                      }
+                    } catch (e) {
+                      showToast(`File picker failed: ${e instanceof Error ? e.message : String(e)}`, 'error');
                     }
                   }}
                 >
