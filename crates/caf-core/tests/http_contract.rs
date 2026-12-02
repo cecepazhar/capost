@@ -19,9 +19,13 @@ fn read(rel: &str) -> String {
 }
 
 fn assert_in_sync<T: TS + 'static>() {
+    assert_in_sync_dir::<T>("http");
+}
+
+fn assert_in_sync_dir<T: TS + 'static>(dir: &str) {
     let cfg = ts_rs::Config::from_env();
     let name = T::ident(&cfg);
-    let rel = format!("frontend/src/lib/generated/http/{name}.ts");
+    let rel = format!("frontend/src/lib/generated/{dir}/{name}.ts");
     let on_disk = read(&rel);
     let from_rust = T::export_to_string(&cfg).unwrap_or_else(|e| panic!("export {name}: {e}"));
     assert_eq!(
@@ -49,6 +53,78 @@ fn generated_ts_matches_rust_types() {
     assert_in_sync::<BuiltRequest>();
     assert_in_sync::<HttpResponse>();
     assert_in_sync::<HttpError>();
+    assert_in_sync::<AuthSource>();
+    assert_in_sync::<SecretScope>();
+}
+
+#[test]
+fn generated_workspace_ts_matches_rust_types() {
+    use caf_core::workspace::*;
+    assert_in_sync_dir::<Variable>("workspace");
+    assert_in_sync_dir::<Environment>("workspace");
+    assert_in_sync_dir::<ParamRow>("workspace");
+    assert_in_sync_dir::<AuthConfig>("workspace");
+    assert_in_sync_dir::<BodyConfig>("workspace");
+    assert_in_sync_dir::<StoredRequest>("workspace");
+    assert_in_sync_dir::<FolderMeta>("workspace");
+    assert_in_sync_dir::<Collection>("workspace");
+    assert_in_sync_dir::<StoredTab>("workspace");
+    assert_in_sync_dir::<WorkspaceSnapshot>("workspace");
+}
+
+#[test]
+fn workspace_wrapper_uses_generated_types_and_the_store_has_no_domain_localstorage() {
+    let ws = read("frontend/src/lib/api/workspace.ts");
+    for t in [
+        "WorkspaceSnapshot",
+        "Collection",
+        "Environment",
+        "Variable",
+        "StoredTab",
+    ] {
+        assert!(
+            ws.contains(&format!("generated/workspace/{t}")),
+            "api/workspace.ts must import `{t}` from $lib/generated/workspace"
+        );
+        assert!(
+            !ws.contains(&format!("interface {t}")) && !ws.contains(&format!("type {t} =")),
+            "api/workspace.ts must not re-declare `{t}`"
+        );
+    }
+    for cmd in [
+        "workspace_load",
+        "workspace_save_collection",
+        "workspace_delete_collection",
+        "workspace_save_environment",
+        "workspace_delete_environment",
+        "workspace_save_globals",
+        "workspace_set_active_environment",
+        "workspace_save_tabs",
+        "workspace_mark_seeded",
+    ] {
+        assert!(
+            ws.contains(&format!("'{cmd}'")),
+            "api/workspace.ts must call `{cmd}`"
+        );
+    }
+    // the store may only use localStorage for engine settings, never for domain data
+    let store = read("frontend/src/lib/stores/workbench.svelte.ts");
+    assert!(
+        !store.contains("persist(STORAGE_KEY_COLS")
+            && !store.contains("persist(STORAGE_KEY_ENVS")
+            && !store.contains("persist(STORAGE_KEY_HIST")
+            && !store.contains("persist(STORAGE_KEY_GLOBALS")
+            && !store.contains("persist(STORAGE_KEY_TABS")
+    );
+    for line in store
+        .lines()
+        .filter(|l| l.contains("loadJson<") && !l.contains("function loadJson"))
+    {
+        assert!(
+            line.contains("STORAGE_KEY_SETTINGS"),
+            "loadJson may only read settings, found: {line}"
+        );
+    }
 }
 
 #[test]

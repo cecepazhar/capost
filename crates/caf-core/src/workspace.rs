@@ -648,6 +648,8 @@ pub fn save_collection(
         let secrets = Secrets::new(&tx, key_hex);
         let prefix = format!("{}/", col.id);
         let mut keep = HashSet::new();
+        // Request credentials are keyed by request id (shared by saved requests and their open tabs).
+        let mut keep_requests = HashSet::new(); // refs are GC'd globally by `gc_request_secrets`
 
         let auth_json = col
             .auth
@@ -727,8 +729,8 @@ pub fn save_collection(
             stored.auth = split_auth(
                 &secrets,
                 &r.auth,
-                &format!("{prefix}auth/request/{}", r.id),
-                &mut keep,
+                &format!("auth/request/{}", r.id),
+                &mut keep_requests,
             )?;
             tx.execute(
                 "INSERT INTO ws_requests(id, collection_id, position, folder_path, name, method, url, body_json, updated_at)
@@ -739,6 +741,7 @@ pub fn save_collection(
         }
 
         secrets.retain_under(&prefix, &keep)?;
+        gc_request_secrets(&tx, key_hex)?;
     }
     tx.commit().map_err(dberr)
 }
@@ -755,7 +758,7 @@ pub fn list_collections(conn: &Connection, key_hex: &str) -> Result<Vec<Collecti
         i64,
     );
     let mut stmt = conn
-        .prepare("SELECT id, name, description, auth_json, pre_request_script, test_script, created_at FROM ws_collections ORDER BY position")
+        .prepare("SELECT id, name, description, auth_json, pre_request_script, test_script, created_at FROM ws_collections ORDER BY position DESC")
         .map_err(dberr)?;
     let rows: Vec<Row> = stmt
         .query_map([], |r| {
@@ -817,7 +820,7 @@ pub fn list_collections(conn: &Connection, key_hex: &str) -> Result<Vec<Collecti
         let mut requests = Vec::new();
         for (rid, body_json) in rrows {
             let mut req: StoredRequest = from_json(&body_json)?;
-            req.auth = mark_auth(&secrets, req.auth, &format!("{prefix}auth/request/{rid}"))?;
+            req.auth = mark_auth(&secrets, req.auth, &format!("auth/request/{rid}"))?;
             requests.push(req);
         }
 
@@ -848,7 +851,276 @@ pub fn delete_collection(conn: &mut Connection, key_hex: &str, id: &str) -> Resu
         tx.execute(sql, params![id]).map_err(dberr)?;
     }
     Secrets::new(&tx, key_hex).retain_under(&format!("{id}/"), &HashSet::new())?;
+    gc_request_secrets(&tx, key_hex)?;
     tx.commit().map_err(dberr)
+}
+
+/// Delete request-credential secrets whose request id is in neither a saved request nor an open tab.
+fn gc_request_secrets(conn: &Connection, key_hex: &str) -> Result<(), CafError> {
+    let mut live: HashSet<String> = HashSet::new();
+    for sql in [
+        "SELECT id FROM ws_requests",
+        "SELECT json_extract(request_json, '$.request.id') FROM ws_tabs",
+    ] {
+        let mut stmt = conn.prepare(sql).map_err(dberr)?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .map_err(dberr)?;
+        for id in ids {
+            if let Some(id) = id.map_err(dberr)? {
+                live.insert(id);
+            }
+        }
+    }
+    let secrets = Secrets::new(conn, key_hex);
+    let mut stmt = conn
+        .prepare("SELECT ref FROM ws_secrets WHERE substr(ref, 1, 13) = 'auth/request/'")
+        .map_err(dberr)?;
+    let refs: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .map_err(dberr)?
+        .collect::<Result<_, _>>()
+        .map_err(dberr)?;
+    for r in refs {
+        let id = r
+            .trim_start_matches("auth/request/")
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        if !live.contains(id) {
+            secrets.delete(&r)?;
+        }
+    }
+    Ok(())
+}
+
+// ───────────────────────────── tabs ─────────────────────────────
+
+/// An open request tab. Responses are deliberately **not** persisted (they may echo secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../frontend/src/lib/generated/workspace/")]
+#[serde(rename_all = "camelCase")]
+pub struct StoredTab {
+    pub id: String,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub source_collection_id: Option<String>,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub preview: Option<bool>,
+    pub request: StoredRequest,
+}
+
+pub fn save_tabs(
+    conn: &mut Connection,
+    key_hex: &str,
+    tabs: &[StoredTab],
+    active: Option<&str>,
+) -> Result<(), CafError> {
+    let tx = conn.transaction().map_err(dberr)?;
+    {
+        let secrets = Secrets::new(&tx, key_hex);
+        let mut keep = HashSet::new();
+        tx.execute("DELETE FROM ws_tabs", []).map_err(dberr)?;
+        for (pos, t) in tabs.iter().enumerate() {
+            let mut stored = t.clone();
+            stored.request.auth = split_auth(
+                &secrets,
+                &t.request.auth,
+                &format!("auth/request/{}", t.request.id),
+                &mut keep,
+            )?;
+            tx.execute(
+                "INSERT INTO ws_tabs(id, position, is_active, source_id, source_collection_id, dirty, request_json, response_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+                params![t.id, pos as i64, active == Some(t.id.as_str()), t.source_id, t.source_collection_id, t.dirty, json(&stored)?],
+            )
+            .map_err(dberr)?;
+        }
+    }
+    gc_request_secrets(&tx, key_hex)?;
+    tx.commit().map_err(dberr)
+}
+
+pub fn list_tabs(
+    conn: &Connection,
+    key_hex: &str,
+) -> Result<(Vec<StoredTab>, Option<String>), CafError> {
+    let secrets = Secrets::new(conn, key_hex);
+    let mut stmt = conn
+        .prepare("SELECT request_json, is_active, id FROM ws_tabs ORDER BY position")
+        .map_err(dberr)?;
+    let rows: Vec<(String, bool, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(dberr)?
+        .collect::<Result<_, _>>()
+        .map_err(dberr)?;
+    let mut tabs = Vec::new();
+    let mut active = None;
+    for (json_s, is_active, id) in rows {
+        let mut t: StoredTab = from_json(&json_s)?;
+        t.request.auth = mark_auth(
+            &secrets,
+            t.request.auth,
+            &format!("auth/request/{}", t.request.id),
+        )?;
+        if is_active {
+            active = Some(id);
+        }
+        tabs.push(t);
+    }
+    Ok((tabs, active))
+}
+
+// ───────────────────────────── snapshot + database wrappers ─────────────────────────────
+
+/// Everything the workbench needs at start-up, secrets masked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../frontend/src/lib/generated/workspace/")]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSnapshot {
+    pub collections: Vec<Collection>,
+    pub environments: Vec<Environment>,
+    pub globals: Vec<Variable>,
+    pub active_environment_id: Option<String>,
+    pub tabs: Vec<StoredTab>,
+    pub active_tab_id: Option<String>,
+    /// First-run sample data has been offered once (never re-seed after the user deletes it).
+    pub seeded: bool,
+}
+
+pub fn load_workspace(conn: &Connection, key_hex: &str) -> Result<WorkspaceSnapshot, CafError> {
+    let (tabs, active_tab_id) = list_tabs(conn, key_hex)?;
+    let seeded: Option<String> = conn
+        .query_row("SELECT v FROM ws_state WHERE k = 'seeded'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(dberr)?;
+    Ok(WorkspaceSnapshot {
+        collections: list_collections(conn, key_hex)?,
+        environments: list_environments(conn, key_hex)?,
+        globals: list_globals(conn, key_hex)?,
+        active_environment_id: active_environment(conn)?,
+        tabs,
+        active_tab_id,
+        seeded: seeded.is_some(),
+    })
+}
+
+pub fn mark_seeded(conn: &Connection) -> Result<(), CafError> {
+    conn.execute(
+        "INSERT INTO ws_state(k, v) VALUES ('seeded', '1') ON CONFLICT(k) DO NOTHING",
+        [],
+    )
+    .map_err(dberr)?;
+    Ok(())
+}
+
+fn with_db<T>(f: impl FnOnce(&mut Connection, &str) -> Result<T, CafError>) -> Result<T, CafError> {
+    let key = crate::vault::ensure_unlocked_key()?;
+    let mut conn = crate::db::open()?;
+    f(&mut conn, &key)
+}
+
+pub fn db_load_workspace() -> Result<WorkspaceSnapshot, CafError> {
+    with_db(|c, k| load_workspace(c, k))
+}
+pub fn db_save_collection(col: &Collection) -> Result<(), CafError> {
+    with_db(|c, k| save_collection(c, k, col))
+}
+pub fn db_delete_collection(id: &str) -> Result<(), CafError> {
+    with_db(|c, k| delete_collection(c, k, id))
+}
+pub fn db_save_environment(env: &Environment) -> Result<(), CafError> {
+    with_db(|c, k| save_environment(c, k, env))
+}
+pub fn db_delete_environment(id: &str) -> Result<(), CafError> {
+    with_db(|c, k| delete_environment(c, k, id))
+}
+pub fn db_save_globals(vars: &[Variable]) -> Result<(), CafError> {
+    with_db(|c, k| save_globals(c, k, vars))
+}
+pub fn db_set_active_environment(id: Option<&str>) -> Result<(), CafError> {
+    with_db(|c, _| set_active_environment(c, id))
+}
+pub fn db_save_tabs(tabs: &[StoredTab], active: Option<&str>) -> Result<(), CafError> {
+    with_db(|c, k| save_tabs(c, k, tabs, active))
+}
+pub fn db_mark_seeded() -> Result<(), CafError> {
+    with_db(|c, _| mark_seeded(c))
+}
+
+// ───────────────────────────── send-time secret scope ─────────────────────────────
+
+use crate::http_engine::{AuthSource, HttpAuth, HttpError, HttpResponse, SendRequest};
+
+/// Merge secret variables and stored credentials into `input` (webview-held values win for variables).
+pub fn apply_secret_scope(
+    conn: &Connection,
+    key_hex: &str,
+    input: &mut SendRequest,
+) -> Result<(), CafError> {
+    let Some(scope) = input.secret_scope.clone() else {
+        return Ok(());
+    };
+    let mut vars = resolve_variables(
+        conn,
+        key_hex,
+        scope.collection_id.as_deref(),
+        scope.environment_id.as_deref(),
+    )?;
+    vars.extend(std::mem::take(&mut input.vars));
+    input.vars = vars;
+
+    let owner = scope.auth_source.map(|s| match s {
+        AuthSource::Request { request_id } => format!("auth/request/{request_id}"),
+        AuthSource::Folder {
+            collection_id,
+            path,
+        } => format!("{collection_id}/auth/folder/{path}"),
+        AuthSource::Collection { collection_id } => format!("{collection_id}/auth/collection"),
+    });
+    if let Some(owner) = owner {
+        let secrets = Secrets::new(conn, key_hex);
+        let fill = |slot: &mut String, field: &str| -> Result<(), CafError> {
+            if slot.is_empty()
+                && let Some(s) = secrets.get(&format!("{owner}/{field}"))?
+            {
+                *slot = s.expose_secret().to_string();
+            }
+            Ok(())
+        };
+        match &mut input.request.auth {
+            HttpAuth::Bearer { token } => fill(token, "bearerToken")?,
+            HttpAuth::Basic { password, .. } | HttpAuth::Digest { password, .. } => {
+                fill(password, "basicPass")?
+            }
+            HttpAuth::ApiKey { value, .. } => fill(value, "apiKeyValue")?,
+            HttpAuth::OAuth2 { token, .. } => fill(token, "oauth2Token")?,
+            HttpAuth::None => {}
+        }
+    }
+    Ok(())
+}
+
+/// The one send entry point for the app: resolves secrets from the encrypted store (never from the webview), then sends.
+pub async fn send_request_scoped(mut input: SendRequest) -> Result<HttpResponse, HttpError> {
+    if input.secret_scope.is_some() {
+        input = tokio::task::spawn_blocking(move || {
+            with_db(|c, k| apply_secret_scope(c, k, &mut input)).map(|()| input)
+        })
+        .await
+        .map_err(|e| HttpError::Request {
+            message: format!("secret resolution task failed: {e}"),
+        })?
+        .map_err(|e| HttpError::Request {
+            message: format!("could not read stored secrets: {e}"),
+        })?;
+    }
+    crate::http_engine::send_request(input).await
 }
 
 // ───────────────────────────── resolution (engine only) ─────────────────────────────

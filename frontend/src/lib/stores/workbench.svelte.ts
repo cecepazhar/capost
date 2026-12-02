@@ -6,6 +6,9 @@ import { sendHttpRequest, previewHttpRequest, cancelHttpRequest, HttpEngineError
 import type { HttpAuth } from '$lib/generated/http/HttpAuth';
 import type { HttpBody } from '$lib/generated/http/HttpBody';
 import type { KeyValue } from '$lib/generated/http/KeyValue';
+import * as wsApi from '$lib/api/workspace';
+import type { SecretScope } from '$lib/generated/http/SecretScope';
+import { showToast } from '$lib/stores/uiNotifications.svelte';
 import { dynamicVar } from '$lib/scripting/dynamicVars';
 import {
   hasCode,
@@ -49,6 +52,8 @@ export interface AuthConfig {
   oauth2Token?: string;
   oauth2Prefix?: string;
   oauth2AddTo?: 'header' | 'query';
+  /** Set by the backend: credential fields that have a stored (encrypted) secret. A blank field listed here keeps its secret. */
+  secretsSet?: string[];
 }
 
 export type BodyType = 'none' | 'json' | 'text' | 'xml' | 'form-data' | 'urlencoded' | 'binary';
@@ -120,6 +125,9 @@ export interface EnvironmentVariable {
   enabled: boolean;
   key: string;
   value: string;
+  /** Secret variables live only in the encrypted store; the value is masked (empty) when loaded. */
+  secret?: boolean;
+  hasValue?: boolean;
 }
 
 export interface EnvironmentItem {
@@ -177,13 +185,20 @@ export function uid(): string {
   return Math.random().toString(36).slice(2, 11) + Date.now().toString(36);
 }
 
-const STORAGE_KEY_TABS = 'capost_tabs_v2';
-const STORAGE_KEY_ACTIVE_TAB = 'capost_active_tab_v2';
-const STORAGE_KEY_COLS = 'capost_collections_v1';
-const STORAGE_KEY_ENVS = 'capost_environments_v1';
-const STORAGE_KEY_ACTIVE_ENV = 'capost_active_env_id_v1';
-const STORAGE_KEY_HIST = 'capost_history_v1';
-const STORAGE_KEY_GLOBALS = 'capost_globals_v1';
+/**
+ * Legacy plaintext localStorage keys. Domain data (collections, environments, globals, tabs, history)
+ * is NOT read or written here any more — it lives in the encrypted Rust store (see `hydrate`).
+ * They are only referenced to detect data that still has to be migrated (P0-1d).
+ */
+const LEGACY_DOMAIN_KEYS = [
+  'capost_tabs_v2',
+  'capost_active_tab_v2',
+  'capost_collections_v1',
+  'capost_environments_v1',
+  'capost_active_env_id_v1',
+  'capost_history_v1',
+  'capost_globals_v1'
+] as const;
 const STORAGE_KEY_SETTINGS = 'capost_wb_settings_v1';
 
 /** Response bodies above this size are not persisted (kept in memory only). */
@@ -327,56 +342,46 @@ function clone<T>(v: T): T {
 }
 
 // ---------- State ----------
-function initialTabs(): RequestTab[] {
-  const saved = loadJson<RequestTab[] | null>(STORAGE_KEY_TABS, null);
-  if (saved && saved.length) {
-    const seen = new Set<string>();
-    const restored = saved
-      .map((t) => ({
-        ...t,
-        request: normalizeRequest(t.request),
-        response: t.response ?? null,
-        sending: false,
-        report: null
-      }))
-      // drop duplicate tabs of the same source and untouched empty tabs
-      .filter((t) => {
-        if (t.sourceId) {
-          if (seen.has(t.sourceId)) return false;
-          seen.add(t.sourceId);
-        }
-        return t.dirty || t.sourceId || t.request.url.trim() !== '';
-      });
-    if (restored.length) return restored;
-  }
-  return [
-    {
-      id: uid(),
-      sourceId: null,
-      sourceCollectionId: null,
-      request: newRequest(),
-      response: null,
-      sending: false,
-      dirty: false
-    }
-  ];
+function freshTab(): RequestTab {
+  return { id: uid(), sourceId: null, sourceCollectionId: null, request: newRequest(), response: null, sending: false, dirty: false };
 }
 
-const bootTabs = initialTabs();
-const bootActive = loadJson<string>(STORAGE_KEY_ACTIVE_TAB, '');
-let tabs = $state<RequestTab[]>(bootTabs);
-let activeTabId = $state<string>(bootTabs.some((t) => t.id === bootActive) ? bootActive : bootTabs[0].id);
+/** Rebuild tabs from the stored ones (responses are never persisted). */
+function restoreTabs(stored: wsApi.StoredTab[]): RequestTab[] {
+  const seen = new Set<string>();
+  const restored: RequestTab[] = [];
+  for (const st of stored) {
+    const t: RequestTab = {
+      id: st.id,
+      sourceId: st.sourceId ?? null,
+      sourceCollectionId: st.sourceCollectionId ?? null,
+      request: normalizeRequest(wsApi.stripNulls(st.request) as unknown as WorkbenchRequest),
+      response: null,
+      sending: false,
+      dirty: !!st.dirty,
+      preview: st.preview ?? undefined,
+      report: null
+    };
+    // drop duplicate tabs of the same source and untouched empty tabs
+    if (t.sourceId) {
+      if (seen.has(t.sourceId)) continue;
+      seen.add(t.sourceId);
+    }
+    if (t.dirty || t.sourceId || t.request.url.trim() !== '') restored.push(t);
+  }
+  return restored;
+}
 
-let collections = $state<CollectionItem[]>(
-  loadJson<CollectionItem[]>(STORAGE_KEY_COLS, DEFAULT_COLLECTIONS).map((c) => ({
-    ...c,
-    requests: (c.requests ?? []).map(normalizeRequest)
-  }))
-);
-let environments = $state<EnvironmentItem[]>(loadJson<EnvironmentItem[]>(STORAGE_KEY_ENVS, DEFAULT_ENVIRONMENTS));
-let activeEnvironmentId = $state<string | null>(loadJson<string | null>(STORAGE_KEY_ACTIVE_ENV, 'env_local'));
-let history = $state<HistoryEntry[]>(loadJson<HistoryEntry[]>(STORAGE_KEY_HIST, []));
-let globals = $state<EnvironmentVariable[]>(loadJson<EnvironmentVariable[]>(STORAGE_KEY_GLOBALS, []));
+const bootTab = freshTab();
+let tabs = $state<RequestTab[]>([bootTab]);
+let activeTabId = $state<string>(bootTab.id);
+
+let collections = $state<CollectionItem[]>([]);
+let environments = $state<EnvironmentItem[]>([]);
+let activeEnvironmentId = $state<string | null>(null);
+/** In-memory only until P0-1c (history masking) lands; never written to localStorage. */
+let history = $state<HistoryEntry[]>([]);
+let globals = $state<EnvironmentVariable[]>([]);
 let settings = $state<WorkbenchSettings>({
   sslVerify: true,
   followRedirects: true,
@@ -385,26 +390,186 @@ let settings = $state<WorkbenchSettings>({
 });
 let closedStack: WorkbenchRequest[] = [];
 
+/** loading → ready (persisting to the encrypted store) | unavailable (no desktop backend) | error (load failed; saving is disabled). */
+let workspaceStatus = $state<'loading' | 'ready' | 'unavailable' | 'error'>('loading');
+let workspaceError = $state('');
+
 const abortTokens = new Map<string, number>();
 /** tabId -> engine request id of the send currently in flight (for real cancellation). */
 const activeRequestIds = new Map<string, string>();
 
-function persistTabs() {
-  persist(STORAGE_KEY_TABS, () =>
-    tabs.map((t) => ({ ...t, sending: false, report: null, response: slimResponse(t.response) ?? null }))
-  );
-  persist(STORAGE_KEY_ACTIVE_TAB, () => activeTabId);
+// ---------- Persistence: encrypted Rust store over IPC ----------
+// The in-memory state above is a cache. Saves are debounced, serialized, diffed per entity, and
+// DISABLED until the initial load succeeded (so an empty cache can never overwrite stored data).
+const savedSnapshots = new Map<string, string>();
+let persistEnabled = false;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let saveChain: Promise<void> = Promise.resolve();
+let lastSaveToast = 0;
+
+function scheduleSave() {
+  if (!persistEnabled) return;
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveChain = saveChain.then(flushSaves).catch((e) => {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error('[workbench] saving the workspace failed:', e);
+      if (Date.now() - lastSaveToast > 10_000) {
+        lastSaveToast = Date.now();
+        showToast(`Could not save your workspace: ${msg}`, 'error');
+      }
+    });
+  }, 400);
 }
-const persistCollections = () => persist(STORAGE_KEY_COLS, () => collections);
-const persistEnvs = () => persist(STORAGE_KEY_ENVS, () => environments);
-const persistHistory = () => persist(STORAGE_KEY_HIST, () => history);
-const persistGlobals = () => persist(STORAGE_KEY_GLOBALS, () => globals);
+
+const persistTabs = scheduleSave;
+const persistCollections = scheduleSave;
+const persistEnvs = scheduleSave;
+const persistGlobals = scheduleSave;
+/** History is memory-only for now (see `history`). */
+const persistHistory = () => {};
+
+function snap(v: unknown): string {
+  return JSON.stringify(v);
+}
+
+async function syncEntities<T extends { id: string }>(
+  prefix: string,
+  items: T[],
+  save: (item: T) => Promise<void>,
+  remove: (id: string) => Promise<void>
+) {
+  const ids = new Set(items.map((i) => i.id));
+  for (const item of items) {
+    const s = snap(item);
+    if (savedSnapshots.get(prefix + item.id) === s) continue;
+    await save(JSON.parse(s) as T);
+    savedSnapshots.set(prefix + item.id, s);
+  }
+  for (const k of [...savedSnapshots.keys()]) {
+    if (k.startsWith(prefix) && !ids.has(k.slice(prefix.length))) {
+      await remove(k.slice(prefix.length));
+      savedSnapshots.delete(k);
+    }
+  }
+}
+
+async function flushSaves() {
+  if (!persistEnabled) return;
+  await syncEntities('c:', collections, (c) => wsApi.workspaceSaveCollection(c as unknown as wsApi.Collection), wsApi.workspaceDeleteCollection);
+  await syncEntities('e:', environments, (e) => wsApi.workspaceSaveEnvironment(e as unknown as wsApi.Environment), wsApi.workspaceDeleteEnvironment);
+
+  const g = snap(globals);
+  if (savedSnapshots.get('globals') !== g) {
+    await wsApi.workspaceSaveGlobals(JSON.parse(g));
+    savedSnapshots.set('globals', g);
+  }
+  // active environment must be written after the environments exist
+  const ae = snap(activeEnvironmentId);
+  if (savedSnapshots.get('activeEnv') !== ae) {
+    await wsApi.workspaceSetActiveEnvironment(activeEnvironmentId);
+    savedSnapshots.set('activeEnv', ae);
+  }
+  const storedTabs = tabs.map((t) => ({
+    id: t.id,
+    sourceId: t.sourceId,
+    sourceCollectionId: t.sourceCollectionId,
+    dirty: t.dirty,
+    preview: t.preview ?? null,
+    request: t.request
+  }));
+  const ts = snap([storedTabs, activeTabId]);
+  if (savedSnapshots.get('tabs') !== ts) {
+    await wsApi.workspaceSaveTabs(JSON.parse(snap(storedTabs)), activeTabId);
+    savedSnapshots.set('tabs', ts);
+  }
+}
+
+function hasLegacyDomainData(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    return LEGACY_DOMAIN_KEYS.some((k) => localStorage.getItem(k) !== null);
+  } catch {
+    return false;
+  }
+}
+
+function adoptCollections(list: wsApi.Collection[]): CollectionItem[] {
+  return list.map((c) => {
+    const col = wsApi.stripNulls(c) as unknown as CollectionItem;
+    return { ...col, requests: (col.requests ?? []).map(normalizeRequest) };
+  });
+}
+
+/** Load the workspace from the encrypted store; first run seeds the sample data once. */
+async function hydrate() {
+  if (!wsApi.workspaceAvailable()) {
+    // Plain-browser preview (dev only): sample data in memory, nothing is persisted anywhere.
+    collections = clone(DEFAULT_COLLECTIONS);
+    environments = clone(DEFAULT_ENVIRONMENTS);
+    activeEnvironmentId = 'env_local';
+    workspaceStatus = 'unavailable';
+    return;
+  }
+  try {
+    const snapshot = await wsApi.workspaceLoad();
+    collections = adoptCollections(snapshot.collections);
+    environments = snapshot.environments.map((e) => wsApi.stripNulls(e) as unknown as EnvironmentItem);
+    globals = snapshot.globals.map((v) => wsApi.stripNulls(v) as unknown as EnvironmentVariable);
+    activeEnvironmentId = snapshot.activeEnvironmentId ?? null;
+    const restored = restoreTabs(snapshot.tabs);
+    if (restored.length) {
+      tabs = restored;
+      activeTabId = restored.some((t) => t.id === snapshot.activeTabId) ? (snapshot.activeTabId as string) : restored[0].id;
+    }
+
+    // What we just loaded is, by definition, what is stored.
+    for (const c of collections) savedSnapshots.set('c:' + c.id, snap(c));
+    for (const e of environments) savedSnapshots.set('e:' + e.id, snap(e));
+    savedSnapshots.set('globals', snap(globals));
+    savedSnapshots.set('activeEnv', snap(activeEnvironmentId));
+    persistEnabled = true;
+
+    // First run: offer the sample collection once (not when legacy data still has to be migrated).
+    if (!snapshot.seeded && !hasLegacyDomainData() && collections.length === 0 && environments.length === 0) {
+      collections = clone(DEFAULT_COLLECTIONS);
+      environments = clone(DEFAULT_ENVIRONMENTS);
+      activeEnvironmentId = 'env_local';
+      await flushSaves();
+      await wsApi.workspaceMarkSeeded();
+    }
+    workspaceStatus = 'ready';
+    scheduleSave();
+  } catch (e) {
+    persistEnabled = false;
+    workspaceStatus = 'error';
+    workspaceError = e instanceof Error ? e.message : String(e);
+    console.error('[workbench] loading the workspace failed:', e);
+    showToast(`Could not load your workspace: ${workspaceError}`, 'error');
+  }
+}
+
+let hydrating: Promise<void> | null = null;
+function ensureHydrated(): Promise<void> {
+  hydrating ??= hydrate();
+  return hydrating;
+}
 
 // ---------- Variables ----------
 const VAR_RE = /\{\{([^{}]+?)\}\}/g;
 
 function rowsToMap(rows: EnvironmentVariable[] | undefined, into: Map<string, string>) {
-  for (const v of rows ?? []) if (v.enabled && v.key.trim()) into.set(v.key.trim(), v.value);
+  // Secret variables are resolved in Rust at send time; the webview never holds their values.
+  for (const v of rows ?? []) if (v.enabled && v.key.trim() && !v.secret) into.set(v.key.trim(), v.value);
+}
+
+/** Names of secret variables in the active scopes (so "unresolved variable" warnings stay accurate). */
+function secretVariableNames(collectionId: string | null | undefined): Set<string> {
+  const out = new Set<string>();
+  const rows = [...globals, ...(collections.find((c) => c.id === collectionId)?.variables ?? []), ...(environments.find((e) => e.id === activeEnvironmentId)?.variables ?? [])];
+  for (const v of rows) if (v.secret && v.enabled && v.key.trim()) out.add(v.key.trim());
+  return out;
 }
 
 /** Variables in Postman precedence: globals < collection < environment < local. */
@@ -590,11 +755,25 @@ export async function previewRequest(req: WorkbenchRequest, collectionId: string
 const builtBodyText = (b: BuiltRequest | null): string | null => (b && b.body.type === 'text' ? b.body.content : null);
 
 // ---------- Transport ----------
-async function transport(request: HttpRequest, vars: Record<string, string>, requestId: string): Promise<WorkbenchResponse> {
+/**
+ * Tells Rust where to find what the webview does not hold: secret variables of the active scopes and the
+ * stored credentials of the auth block in use. Only sent when the encrypted store is active.
+ */
+function secretScopeFor(req: WorkbenchRequest, collectionId: string | null, authFrom: string): SecretScope | undefined {
+  if (workspaceStatus !== 'ready') return undefined;
+  let authSource: SecretScope['authSource'] = null;
+  if (authFrom === 'request') authSource = { kind: 'request', requestId: req.id };
+  else if (authFrom.startsWith('folder:') && collectionId) authSource = { kind: 'folder', collectionId, path: authFrom.slice('folder:'.length) };
+  else if (authFrom === 'collection' && collectionId) authSource = { kind: 'collection', collectionId };
+  return { collectionId, environmentId: activeEnvironmentId, authSource };
+}
+
+async function transport(request: HttpRequest, vars: Record<string, string>, requestId: string, secretScope?: SecretScope): Promise<WorkbenchResponse> {
   const r = await sendHttpRequest({
     requestId,
     request,
     vars,
+    secretScope,
     settings: { timeoutMs: settings.timeoutMs, verifyTls: settings.sslVerify, followRedirects: settings.followRedirects }
   });
   return {
@@ -745,9 +924,10 @@ async function executeRequest(
 
   // 2. build + send
   const vars = resolveVars(collectionId, local);
+  const secretNames = secretVariableNames(collectionId);
   const unresolvedNames = new Set<string>();
   for (const n of [...variableNames(req.url), ...req.headers.flatMap((h) => (h.enabled ? variableNames(h.value) : []))])
-    if (!vars.has(n) && !n.startsWith('$')) unresolvedNames.add(n);
+    if (!vars.has(n) && !n.startsWith('$') && !secretNames.has(n)) unresolvedNames.add(n);
   if (unresolvedNames.size)
     report.logs.push({ level: 'warn', message: `Unresolved variable(s): ${[...unresolvedNames].map((n) => `{{${n}}}`).join(', ')}`, source: 'CAPost' });
 
@@ -757,7 +937,7 @@ async function executeRequest(
     const httpReq = toHttpRequest(req, authSrc.auth);
     const sendVars = engineVars(httpReq, vars);
     built = await previewHttpRequest(httpReq, sendVars);
-    response = await transport(httpReq, sendVars, opts.requestId ?? uid());
+    response = await transport(httpReq, sendVars, opts.requestId ?? uid(), secretScopeFor(req, collectionId, authSrc.from));
   } catch (err: any) {
     if (err instanceof CancelledError || (err instanceof HttpEngineError && err.kind === 'cancelled')) throw new CancelledError();
     response = {
@@ -1364,6 +1544,7 @@ function findSourceCollection(tab: RequestTab): CollectionItem | undefined {
 }
 
 export function getWorkbench() {
+  void ensureHydrated();
   const api = {
     // ----- tabs -----
     get tabs() {
@@ -1468,6 +1649,16 @@ export function getWorkbench() {
     get collections() {
       return collections;
     },
+    get workspaceStatus() {
+      return workspaceStatus;
+    },
+    get workspaceError() {
+      return workspaceError;
+    },
+    /** Resolves when the initial load from the encrypted store has finished (success or failure). */
+    whenReady(): Promise<void> {
+      return ensureHydrated();
+    },
     get environments() {
       return environments;
     },
@@ -1488,7 +1679,7 @@ export function getWorkbench() {
     },
     setActiveEnvironment(id: string | null) {
       activeEnvironmentId = id;
-      persist(STORAGE_KEY_ACTIVE_ENV, () => activeEnvironmentId);
+      scheduleSave();
     },
     variables(collectionId: string | null = currentTab().sourceCollectionId): Map<string, string> {
       return resolveVars(collectionId);
@@ -1609,7 +1800,7 @@ export function getWorkbench() {
       environments = environments.filter((e) => e.id !== id);
       if (activeEnvironmentId === id) {
         activeEnvironmentId = environments[0]?.id ?? null;
-        persist(STORAGE_KEY_ACTIVE_ENV, () => activeEnvironmentId);
+        scheduleSave();
       }
       persistEnvs();
     },

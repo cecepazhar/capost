@@ -12,6 +12,11 @@
 
   let filter = $state('');
   let selectedId = $state<string | null>(page.url.searchParams.get('id') ?? wb.collections[0]?.id ?? null);
+  // the workspace loads asynchronously from the encrypted store: select the first collection once it is there
+  $effect(() => {
+    if (wb.workspaceStatus === 'loading') return;
+    if (selectedId === null || !wb.collections.some((c) => c.id === selectedId)) selectedId = wb.collections[0]?.id ?? null;
+  });
   let selectedReqId = $state<string | null>(null);
   let detailTab = $state<'params' | 'headers' | 'body' | 'auth' | 'scripts' | 'docs'>('params');
   let modalOpen = $state(false);

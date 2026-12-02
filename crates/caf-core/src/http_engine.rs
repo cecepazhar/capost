@@ -166,6 +166,37 @@ pub struct SendRequest {
     pub request: HttpRequest,
     pub vars: HashMap<String, String>,
     pub settings: HttpSettings,
+    /// Where Rust should look up secret values the webview never holds (see `workspace::send_request_scoped`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub secret_scope: Option<SecretScope>,
+}
+
+/// Which stored owner an auth block came from, so Rust can fill its masked credential fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../frontend/src/lib/generated/http/")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum AuthSource {
+    Request { request_id: String },
+    Folder { collection_id: String, path: String },
+    Collection { collection_id: String },
+}
+
+/// Secret lookup scope for one send. Secret variables and stored credentials are merged in Rust.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../frontend/src/lib/generated/http/")]
+#[serde(rename_all = "camelCase")]
+pub struct SecretScope {
+    #[serde(default)]
+    pub collection_id: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    #[serde(default)]
+    pub auth_source: Option<AuthSource>,
 }
 
 // ───────────────────────────── built request ─────────────────────────────

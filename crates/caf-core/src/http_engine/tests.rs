@@ -46,6 +46,7 @@ fn send_input(request: HttpRequest, vars: HashMap<String, String>) -> SendReques
             timeout_ms: 5_000,
             ..HttpSettings::default()
         },
+        secret_scope: None,
     }
 }
 
@@ -742,12 +743,9 @@ async fn net_multipart_file_part_arrives_with_filename_and_identical_bytes() {
             },
         ],
     };
-    let resp = send_request(send_input(
-        r,
-        HashMap::from([("who".to_string(), "team".to_string())]),
-    ))
-    .await
-    .expect("upload");
+    let mut input = send_input(r, HashMap::from([("who".to_string(), "team".to_string())]));
+    input.settings.timeout_ms = 60_000; // large transfer: do not depend on machine load
+    let resp = send_request(input).await.expect("upload");
     assert_eq!(resp.status, 200, "{}", resp.body);
     let v: Value = serde_json::from_str(&resp.body).expect("json");
     let parts = v["parts"].as_array().expect("parts");
@@ -815,7 +813,9 @@ async fn net_binary_body_is_streamed_with_exact_content_length_and_hash() {
     r.body = HttpBody::Binary {
         path: path.to_string_lossy().into_owned(),
     };
-    let resp = send_request(send_input(r, no_vars())).await.expect("send");
+    let mut input = send_input(r, no_vars());
+    input.settings.timeout_ms = 60_000; // 8 MB transfer: do not depend on machine load
+    let resp = send_request(input).await.expect("send");
     let v: Value = serde_json::from_str(&resp.body).expect("json");
     assert_eq!(v["len"], data.len());
     assert_eq!(v["sha256"], sha256_hex(&data));

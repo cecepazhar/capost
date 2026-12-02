@@ -10,6 +10,13 @@
 
   /** 'globals' selects the workspace-wide globals; anything else is an environment id. */
   let selectedId = $state<string>(wb.activeEnvironmentId || wb.environments[0]?.id || 'globals');
+  // the workspace loads asynchronously from the encrypted store: choose the initial selection once it is there
+  let selectionInitialised = false;
+  $effect(() => {
+    if (selectionInitialised || wb.workspaceStatus === 'loading') return;
+    selectionInitialised = true;
+    selectedId = wb.activeEnvironmentId || wb.environments[0]?.id || 'globals';
+  });
   let modalOpen = $state(false);
   let newName = $state('');
   let reveal = $state(false);

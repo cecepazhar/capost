@@ -9,6 +9,10 @@
 
   const wb = getWorkbench();
   let selectedCollectionId = $state<string>(wb.collections[0]?.id || '');
+  // the workspace loads asynchronously from the encrypted store: pick the first collection once it is there
+  $effect(() => {
+    if (!wb.collections.some((c) => c.id === selectedCollectionId)) selectedCollectionId = wb.collections[0]?.id ?? '';
+  });
   let iterations = $state<number>(1);
   let delayMs = $state<number>(50);
   let isRunning = $state<boolean>(false);

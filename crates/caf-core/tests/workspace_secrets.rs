@@ -483,3 +483,215 @@ fn wrong_key_cannot_decrypt_the_envelope() {
         "envelope must not open with another key"
     );
 }
+
+// ───────────── P0-1b: tabs + send-time secret scope ─────────────
+
+use caf_core::http_engine::{
+    AuthSource, HttpAuth, HttpBody, HttpRequest, HttpSettings, KeyValue, SecretScope, SendRequest,
+    send_request,
+};
+
+fn tab(id: &str, req: StoredRequest) -> StoredTab {
+    StoredTab {
+        id: id.into(),
+        source_id: None,
+        source_collection_id: None,
+        dirty: true,
+        preview: None,
+        request: req,
+    }
+}
+
+#[test]
+fn tabs_roundtrip_hide_credentials_and_share_secrets_with_the_saved_request_by_id() {
+    let mut d = db();
+    let mut a = auth("bearer");
+    a.bearer_token = SECRET.into();
+    // draft tab only (request not saved in any collection)
+    save_tabs(
+        &mut d.conn,
+        KEY,
+        &[tab("t1", request("r9", "draft", &[], a.clone()))],
+        Some("t1"),
+    )
+    .expect("save tabs");
+    assert!(!all_plain_text(&d.conn).contains(SECRET));
+    let (tabs, active) = list_tabs(&d.conn, KEY).expect("list");
+    assert_eq!(active.as_deref(), Some("t1"));
+    assert_eq!(tabs[0].request.auth.bearer_token, "");
+    assert_eq!(tabs[0].request.auth.secrets_set, ["bearerToken"]);
+    // masked round trip keeps the secret
+    save_tabs(&mut d.conn, KEY, &tabs, Some("t1")).expect("save masked");
+    assert_eq!(secret_count(&d.conn), 1);
+
+    // saving the same request id into a collection reuses the secret (no copy needed)
+    let mut col = collection("c1");
+    col.requests = vec![request("r9", "saved", &[], tabs[0].request.auth.clone())];
+    col.auth = None;
+    col.folders.clear();
+    col.variables.clear();
+    save_collection(&mut d.conn, KEY, &col).expect("save col");
+    assert_eq!(secret_count(&d.conn), 1);
+
+    // closing the tab keeps it (still used by the saved request); deleting both drops it
+    save_tabs(&mut d.conn, KEY, &[], None).expect("close tabs");
+    assert_eq!(secret_count(&d.conn), 1);
+    delete_collection(&mut d.conn, KEY, "c1").expect("delete col");
+    assert_eq!(
+        secret_count(&d.conn),
+        0,
+        "orphaned request credentials must be garbage-collected"
+    );
+}
+
+#[test]
+fn tabs_never_persist_responses() {
+    let mut d = db();
+    save_tabs(
+        &mut d.conn,
+        KEY,
+        &[tab("t1", request("r1", "x", &[], auth("none")))],
+        Some("t1"),
+    )
+    .expect("save");
+    let n: i64 = d
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM ws_tabs WHERE response_json IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("c");
+    assert_eq!(n, 0);
+}
+
+async fn echo_server() -> String {
+    use axum::{Json, Router, extract::Request, routing::any};
+    let app = Router::new().route(
+        "/echo",
+        any(|req: Request| async move {
+            let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+            Json(serde_json::json!({ "authorization": h("authorization"), "xKey": h("x-key"), "uri": req.uri().to_string() }))
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = l.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn send_time_scope_fills_secret_variables_and_masked_credentials_from_the_store() {
+    let base = echo_server().await;
+    let mut d = db();
+
+    // stored: secret env variable + a request whose bearer token is a stored credential
+    save_environment(
+        &mut d.conn,
+        KEY,
+        &Environment {
+            id: "e1".into(),
+            name: "E".into(),
+            description: None,
+            variables: vec![
+                var("v", "apiKey", SECRET, true),
+                var("v2", "base", &base, false),
+            ],
+        },
+    )
+    .expect("env");
+    let mut a = auth("bearer");
+    a.bearer_token = format!("{SECRET}-bearer");
+    let mut col = collection("c1");
+    col.requests = vec![request("r1", "r", &[], a)];
+    save_collection(&mut d.conn, KEY, &col).expect("col");
+
+    // what the webview sends: masked credential (empty token), NO secret values anywhere
+    let req = HttpRequest {
+        method: "GET".into(),
+        url: "{{base}}/echo".into(),
+        path_vars: vec![],
+        params: vec![],
+        headers: vec![KeyValue {
+            key: "X-Key".into(),
+            value: "{{apiKey}}".into(),
+            enabled: true,
+        }],
+        auth: HttpAuth::Bearer {
+            token: String::new(),
+        },
+        body: HttpBody::None,
+        send_body_on_get: false,
+    };
+    let mut input = SendRequest {
+        request_id: String::new(),
+        request: req,
+        vars: HashMap::new(), // the webview holds no secret variable values
+        settings: HttpSettings::default(),
+        secret_scope: Some(SecretScope {
+            collection_id: Some("c1".into()),
+            environment_id: Some("e1".into()),
+            auth_source: Some(AuthSource::Request {
+                request_id: "r1".into(),
+            }),
+        }),
+    };
+    assert!(
+        !serde_json::to_string(&input)
+            .expect("json")
+            .contains(SECRET),
+        "the IPC payload must not contain a secret"
+    );
+
+    apply_secret_scope(&d.conn, KEY, &mut input).expect("scope");
+    let resp = send_request(input).await.expect("send");
+    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+    assert_eq!(v["authorization"], format!("Bearer {SECRET}-bearer"));
+    assert_eq!(v["xKey"], SECRET);
+}
+
+#[tokio::test]
+async fn webview_values_override_stored_variables_but_do_not_override_to_blank_secrets() {
+    let mut d = db();
+    save_environment(
+        &mut d.conn,
+        KEY,
+        &Environment {
+            id: "e1".into(),
+            name: "E".into(),
+            description: None,
+            variables: vec![
+                var("a", "who", "stored", false),
+                var("b", "tok", SECRET, true),
+            ],
+        },
+    )
+    .expect("env");
+    let mut input = SendRequest {
+        request_id: String::new(),
+        request: HttpRequest {
+            method: "GET".into(),
+            url: "x".into(),
+            path_vars: vec![],
+            params: vec![],
+            headers: vec![],
+            auth: HttpAuth::None,
+            body: HttpBody::None,
+            send_body_on_get: false,
+        },
+        vars: HashMap::from([("who".to_string(), "local-override".to_string())]),
+        settings: HttpSettings::default(),
+        secret_scope: Some(SecretScope {
+            collection_id: None,
+            environment_id: Some("e1".into()),
+            auth_source: None,
+        }),
+    };
+    apply_secret_scope(&d.conn, KEY, &mut input).expect("scope");
+    assert_eq!(input.vars["who"], "local-override");
+    assert_eq!(input.vars["tok"], SECRET);
+}

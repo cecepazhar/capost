@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-workspace-delete-collection"
+description = "Enables the workspace_delete_collection command without any pre-configured scope."
+commands.allow = ["workspace_delete_collection"]
+
+[[permission]]
+identifier = "deny-workspace-delete-collection"
+description = "Denies the workspace_delete_collection command without any pre-configured scope."
+commands.deny = ["workspace_delete_collection"]

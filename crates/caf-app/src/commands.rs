@@ -311,7 +311,7 @@ pub async fn set_performance_prefs(prefs: prefs::PerformancePrefs) -> Result<(),
 pub async fn http_send_request(
     payload: caf_core::http_engine::SendRequest,
 ) -> Result<caf_core::http_engine::HttpResponse, caf_core::http_engine::HttpError> {
-    caf_core::http_engine::send_request(payload).await
+    caf_core::workspace::send_request_scoped(payload).await
 }
 
 /// Resolve a request exactly as `http_send_request` would, without sending it (cURL export, preview).
@@ -329,6 +329,61 @@ pub async fn http_cancel_request(
     request_id: String,
 ) -> Result<bool, caf_core::http_engine::HttpError> {
     Ok(caf_core::http_engine::cancel_request(&request_id))
+}
+
+// Workspace (collections, environments, globals, tabs) — see caf_core::workspace / ADR 0004
+#[tauri::command]
+pub async fn workspace_load() -> Result<caf_core::workspace::WorkspaceSnapshot, CafError> {
+    run_blocking(caf_core::workspace::db_load_workspace).await
+}
+
+#[tauri::command]
+pub async fn workspace_save_collection(
+    collection: caf_core::workspace::Collection,
+) -> Result<(), CafError> {
+    run_blocking(move || caf_core::workspace::db_save_collection(&collection)).await
+}
+
+#[tauri::command]
+pub async fn workspace_delete_collection(id: String) -> Result<(), CafError> {
+    run_blocking(move || caf_core::workspace::db_delete_collection(&id)).await
+}
+
+#[tauri::command]
+pub async fn workspace_save_environment(
+    environment: caf_core::workspace::Environment,
+) -> Result<(), CafError> {
+    run_blocking(move || caf_core::workspace::db_save_environment(&environment)).await
+}
+
+#[tauri::command]
+pub async fn workspace_delete_environment(id: String) -> Result<(), CafError> {
+    run_blocking(move || caf_core::workspace::db_delete_environment(&id)).await
+}
+
+#[tauri::command]
+pub async fn workspace_save_globals(
+    variables: Vec<caf_core::workspace::Variable>,
+) -> Result<(), CafError> {
+    run_blocking(move || caf_core::workspace::db_save_globals(&variables)).await
+}
+
+#[tauri::command]
+pub async fn workspace_set_active_environment(id: Option<String>) -> Result<(), CafError> {
+    run_blocking(move || caf_core::workspace::db_set_active_environment(id.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn workspace_save_tabs(
+    tabs: Vec<caf_core::workspace::StoredTab>,
+    active_id: Option<String>,
+) -> Result<(), CafError> {
+    run_blocking(move || caf_core::workspace::db_save_tabs(&tabs, active_id.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn workspace_mark_seeded() -> Result<(), CafError> {
+    run_blocking(caf_core::workspace::db_mark_seeded).await
 }
 
 // Domain Storage Commands

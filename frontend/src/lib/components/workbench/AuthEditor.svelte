@@ -24,6 +24,16 @@
     ['oauth2', 'OAuth 2.0']
   ];
 
+  type SecretField = 'bearerToken' | 'basicPass' | 'apiKeyValue' | 'oauth2Token';
+  const MASK = '••••••••  (saved)';
+  /** A credential that is stored (encrypted) but not loaded into the UI. */
+  const stored = (f: SecretField) => !!auth.secretsSet?.includes(f) && !auth[f];
+  /** Typing replaces the stored secret; emptying the field removes it (drops the "keep" marker). */
+  function secretInput(f: SecretField) {
+    if (!auth[f]) auth.secretsSet = (auth.secretsSet ?? []).filter((x) => x !== f);
+    onchange();
+  }
+
   function set(t: AuthType) {
     auth.type = t;
     onchange();
@@ -44,12 +54,12 @@
   {:else if auth.type === 'bearer'}
     <label class="wb-field">
       <span>Token</span>
-      <input class="wb-input" bind:value={auth.bearerToken} oninput={onchange} placeholder={'{{token}}'} spellcheck="false" />
+      <input class="wb-input" bind:value={auth.bearerToken} oninput={() => secretInput('bearerToken')} placeholder={stored('bearerToken') ? MASK : '{{token}}'} spellcheck="false" />
     </label>
   {:else if auth.type === 'basic' || auth.type === 'digest'}
     <div class="grid grid-cols-2 gap-3">
       <label class="wb-field"><span>Username</span><input class="wb-input" bind:value={auth.basicUser} oninput={onchange} spellcheck="false" /></label>
-      <label class="wb-field"><span>Password</span><input type="password" class="wb-input" bind:value={auth.basicPass} oninput={onchange} /></label>
+      <label class="wb-field"><span>Password</span><input type="password" class="wb-input" bind:value={auth.basicPass} oninput={() => secretInput('basicPass')} placeholder={stored('basicPass') ? MASK : ''} /></label>
     </div>
     {#if auth.type === 'digest'}
       <p class="text-[11.5px] text-neutral-500">CAPost answers the server's 401 Digest challenge automatically (MD5, qop=auth).</p>
@@ -57,7 +67,7 @@
   {:else if auth.type === 'apikey'}
     <div class="grid grid-cols-2 gap-3">
       <label class="wb-field"><span>Key</span><input class="wb-input" bind:value={auth.apiKeyName} oninput={onchange} spellcheck="false" /></label>
-      <label class="wb-field"><span>Value</span><input class="wb-input" bind:value={auth.apiKeyValue} oninput={onchange} spellcheck="false" /></label>
+      <label class="wb-field"><span>Value</span><input class="wb-input" bind:value={auth.apiKeyValue} oninput={() => secretInput('apiKeyValue')} placeholder={stored('apiKeyValue') ? MASK : ''} spellcheck="false" /></label>
     </div>
     <div class="wb-seg">
       {#each [['header', 'Header'], ['query', 'Query param']] as [k, label] (k)}
@@ -73,7 +83,7 @@
   {:else if auth.type === 'oauth2'}
     <label class="wb-field">
       <span>Access token</span>
-      <input class="wb-input" bind:value={auth.oauth2Token} oninput={onchange} placeholder={'{{access_token}}'} spellcheck="false" />
+      <input class="wb-input" bind:value={auth.oauth2Token} oninput={() => secretInput('oauth2Token')} placeholder={stored('oauth2Token') ? MASK : '{{access_token}}'} spellcheck="false" />
     </label>
     <div class="grid grid-cols-2 gap-3">
       <label class="wb-field"><span>Header prefix</span><input class="wb-input" bind:value={auth.oauth2Prefix} oninput={onchange} spellcheck="false" /></label>

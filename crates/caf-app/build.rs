@@ -65,6 +65,16 @@ const COMMANDS: &[&str] = &[
     "http_send_request",
     "http_preview_request",
     "http_cancel_request",
+    // Workspace
+    "workspace_load",
+    "workspace_save_collection",
+    "workspace_delete_collection",
+    "workspace_save_environment",
+    "workspace_delete_environment",
+    "workspace_save_globals",
+    "workspace_set_active_environment",
+    "workspace_save_tabs",
+    "workspace_mark_seeded",
     // Domain Storage
     "list_requests",
     "save_request",

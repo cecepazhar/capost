@@ -97,6 +97,7 @@ fn input(request: HttpRequest, vars: &HashMap<String, String>) -> SendRequest {
             timeout_ms: 5_000,
             ..HttpSettings::default()
         },
+        secret_scope: None,
     }
 }
 
