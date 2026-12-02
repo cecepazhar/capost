@@ -181,12 +181,16 @@ export async function invoke_setPerformancePrefs(prefs: any): Promise<any> {
   return invoke('set_performance_prefs', { prefs: prefs });
 }
 
-export async function invoke_httpExecuteRequest(payload: any): Promise<any> {
-  return invoke('http_execute_request', { payload: payload });
-}
-
 export async function invoke_httpSendRequest(payload: any): Promise<any> {
   return invoke('http_send_request', { payload: payload });
+}
+
+export async function invoke_httpPreviewRequest(request: any, vars: any): Promise<any> {
+  return invoke('http_preview_request', { request: request, vars: vars });
+}
+
+export async function invoke_httpCancelRequest(requestId: string): Promise<boolean> {
+  return invoke('http_cancel_request', { request_id: requestId });
 }
 
 export async function invoke_listRequests(collectionId: string | null): Promise<any[]> {

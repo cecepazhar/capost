@@ -61,10 +61,11 @@ const COMMANDS: &[&str] = &[
     // Preferences
     "get_performance_prefs",
     "set_performance_prefs",
-    // HTTP Workbench
-    "http_execute_request",
-    // HTTP Engine & Domain Storage
+    // HTTP engine
     "http_send_request",
+    "http_preview_request",
+    "http_cancel_request",
+    // Domain Storage
     "list_requests",
     "save_request",
     "delete_request",

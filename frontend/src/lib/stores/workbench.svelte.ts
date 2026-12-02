@@ -2,10 +2,11 @@
 // Multi-tab request editor, collections (with folders, variables, auth and scripts),
 // environments, globals and history. Persistence is debounced + idle-scheduled so
 // typing never blocks on JSON.stringify.
-import { executeHttpRequest, type HttpResponsePayload } from '$lib/api/http';
-import type { MultipartField } from '$lib/generated/commands';
+import { sendHttpRequest, previewHttpRequest, cancelHttpRequest, HttpEngineError, type BuiltRequest, type HttpRequest } from '$lib/api/http';
+import type { HttpAuth } from '$lib/generated/http/HttpAuth';
+import type { HttpBody } from '$lib/generated/http/HttpBody';
+import type { KeyValue } from '$lib/generated/http/KeyValue';
 import { dynamicVar } from '$lib/scripting/dynamicVars';
-import { md5Hex } from '$lib/scripting/crypto-lite.js';
 import {
   hasCode,
   runScripts,
@@ -385,6 +386,8 @@ let settings = $state<WorkbenchSettings>({
 let closedStack: WorkbenchRequest[] = [];
 
 const abortTokens = new Map<string, number>();
+/** tabId -> engine request id of the send currently in flight (for real cancellation). */
+const activeRequestIds = new Map<string, string>();
 
 function persistTabs() {
   persist(STORAGE_KEY_TABS, () =>
@@ -496,164 +499,113 @@ export function effectiveAuth(req: WorkbenchRequest, collectionId: string | null
 }
 
 // ---------- Build ----------
-export interface BuiltRequest {
-  method: HttpMethod;
-  url: string;
-  headers: Record<string, string>;
-  body: string | null;
-  multipart?: MultipartField[];
-  bodyFile?: string;
-  digest?: { user: string; pass: string };
+// ---------- Request model -> Rust engine ----------
+// The frontend only describes the request. Interpolation, :pathVars, auth injection and body
+// encoding all happen in Rust (caf_core::http_engine) so preview, cURL and send can never diverge.
+export type { BuiltRequest };
+
+const rowToKv = (r: ParamRow): KeyValue => ({ key: r.key, value: r.value, enabled: r.enabled });
+
+function toAuth(a: AuthConfig): HttpAuth {
+  switch (a.type) {
+    case 'bearer':
+      return { type: 'bearer', token: a.bearerToken };
+    case 'basic':
+      return { type: 'basic', username: a.basicUser, password: a.basicPass };
+    case 'apikey':
+      return { type: 'apiKey', name: a.apiKeyName, value: a.apiKeyValue, addTo: a.apiKeyAddTo };
+    case 'oauth2':
+      return { type: 'oAuth2', token: a.oauth2Token ?? '', prefix: a.oauth2Prefix ?? null, addTo: a.oauth2AddTo ?? 'header' };
+    case 'digest':
+      return { type: 'digest', username: a.basicUser, password: a.basicPass };
+    default: // 'none' | 'inherit' (inheritance is resolved by effectiveAuth before this point)
+      return { type: 'none' };
+  }
 }
 
-export function buildRequest(
-  req: WorkbenchRequest,
-  vars: Map<string, string> = resolveVars(null),
-  auth: AuthConfig = req.auth
-): BuiltRequest {
-  const I = (s: string) => interpolateWith(s ?? '', vars);
-  let url = ensureScheme(I(applyPathVars(req.url.trim(), req.pathVars)));
-
-  const headers: Record<string, string> = {};
-  for (const h of req.headers) if (h.enabled && h.key.trim()) headers[I(h.key.trim())] = I(h.value);
-  const hasHeader = (n: string) => Object.keys(headers).some((k) => k.toLowerCase() === n.toLowerCase());
-
-  const extraQuery: [string, string][] = [];
-  for (const p of req.params) if (p.enabled && p.key.trim()) extraQuery.push([I(p.key.trim()), I(p.value)]);
-
-  let digest: BuiltRequest['digest'];
-  const a = auth;
-  if (a.type === 'bearer' && a.bearerToken.trim()) {
-    if (!hasHeader('authorization')) headers['Authorization'] = `Bearer ${I(a.bearerToken.trim())}`;
-  } else if (a.type === 'basic') {
-    const raw = `${I(a.basicUser)}:${I(a.basicPass)}`;
-    if (!hasHeader('authorization')) headers['Authorization'] = `Basic ${btoa(unescape(encodeURIComponent(raw)))}`;
-  } else if (a.type === 'apikey' && a.apiKeyName.trim()) {
-    if (a.apiKeyAddTo === 'query') extraQuery.push([I(a.apiKeyName.trim()), I(a.apiKeyValue)]);
-    else headers[I(a.apiKeyName.trim())] = I(a.apiKeyValue);
-  } else if (a.type === 'oauth2' && (a.oauth2Token ?? '').trim()) {
-    const token = I((a.oauth2Token ?? '').trim());
-    if (a.oauth2AddTo === 'query') extraQuery.push(['access_token', token]);
-    else if (!hasHeader('authorization')) headers['Authorization'] = `${a.oauth2Prefix ?? 'Bearer'} ${token}`.trim();
-  } else if (a.type === 'digest') {
-    digest = { user: I(a.basicUser), pass: I(a.basicPass) };
+function toBody(b: BodyConfig): HttpBody {
+  switch (b.type) {
+    case 'json':
+      return { type: 'json', content: b.rawJson };
+    case 'text':
+      return { type: 'raw', content: b.rawText ?? '', contentType: 'text/plain' };
+    case 'xml':
+      return { type: 'raw', content: b.rawText ?? '', contentType: 'application/xml' };
+    case 'urlencoded':
+      return { type: 'urlEncoded', fields: b.urlencoded.map(rowToKv) };
+    case 'form-data':
+      return {
+        type: 'multipart',
+        parts: b.formData.map((r) => ({
+          name: r.key,
+          kind: r.type === 'file' ? { type: 'file', path: r.src ?? '' } : { type: 'text', value: r.value },
+          contentType: r.contentType || null,
+          enabled: r.enabled
+        }))
+      };
+    case 'binary':
+      return { type: 'binary', path: b.binaryPath ?? '' };
+    default:
+      return { type: 'none' };
   }
-
-  if (extraQuery.length) {
-    const qs = extraQuery.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
-    const hashIdx = url.indexOf('#');
-    const base = hashIdx < 0 ? url : url.slice(0, hashIdx);
-    url = base + (base.includes('?') ? '&' : '?') + qs + (hashIdx < 0 ? '' : url.slice(hashIdx));
-  }
-
-  let body: string | null = null;
-  let multipart: MultipartField[] | undefined;
-  let bodyFile: string | undefined;
-  const bodyAllowed = req.method !== 'HEAD' && (req.method !== 'GET' || req.sendBodyOnGet);
-  if (bodyAllowed) {
-    const b = req.body;
-    if (b.type === 'json' && b.rawJson.trim()) {
-      body = I(b.rawJson);
-      if (!hasHeader('content-type')) headers['Content-Type'] = 'application/json';
-    } else if ((b.type === 'text' || b.type === 'xml') && (b.rawText ?? '').length) {
-      body = I(b.rawText ?? '');
-      if (!hasHeader('content-type')) headers['Content-Type'] = b.type === 'xml' ? 'application/xml' : 'text/plain';
-    } else if (b.type === 'urlencoded') {
-      const p = new URLSearchParams();
-      for (const r of b.urlencoded) if (r.enabled && r.key.trim()) p.append(I(r.key.trim()), I(r.value));
-      body = p.toString();
-      if (!hasHeader('content-type')) headers['Content-Type'] = 'application/x-www-form-urlencoded';
-    } else if (b.type === 'form-data') {
-      multipart = b.formData
-        .filter((r) => r.enabled && r.key.trim())
-        .map((r) =>
-          r.type === 'file'
-            ? { name: I(r.key.trim()), file_path: r.src ?? '', content_type: r.contentType || null }
-            : { name: I(r.key.trim()), value: I(r.value), content_type: r.contentType || null }
-        );
-      for (const k of Object.keys(headers)) if (k.toLowerCase() === 'content-type' && /multipart/i.test(headers[k])) delete headers[k];
-    } else if (b.type === 'binary' && b.binaryPath) {
-      bodyFile = b.binaryPath;
-    }
-  }
-  return { method: req.method, url, headers, body, multipart, bodyFile, digest };
 }
 
-// ---------- Digest auth (RFC 7616, MD5 / qop=auth) ----------
-function digestHeader(challenge: string, method: string, url: string, user: string, pass: string): string | null {
-  if (!/^\s*digest/i.test(challenge)) return null;
-  const params: Record<string, string> = {};
-  for (const m of challenge.matchAll(/(\w+)=(?:"([^"]*)"|([^,\s]*))/g)) params[m[1].toLowerCase()] = m[2] ?? m[3];
-  const { realm = '', nonce = '', opaque, qop, algorithm = 'MD5' } = params;
-  let uri = '/';
-  try {
-    const u = new URL(url);
-    uri = u.pathname + u.search;
-  } catch {}
-  const cnonce = Math.random().toString(16).slice(2, 18);
-  const nc = '00000001';
-  let ha1 = md5Hex(`${user}:${realm}:${pass}`);
-  if (/sess/i.test(algorithm)) ha1 = md5Hex(`${ha1}:${nonce}:${cnonce}`);
-  const ha2 = md5Hex(`${method}:${uri}`);
-  const useQop = qop ? (qop.split(',').map((s) => s.trim()).includes('auth') ? 'auth' : qop.split(',')[0].trim()) : '';
-  const response = useQop ? md5Hex(`${ha1}:${nonce}:${nc}:${cnonce}:${useQop}:${ha2}`) : md5Hex(`${ha1}:${nonce}:${ha2}`);
-  const parts = [`username="${user}"`, `realm="${realm}"`, `nonce="${nonce}"`, `uri="${uri}"`, `algorithm=${algorithm}`, `response="${response}"`];
-  if (useQop) parts.push(`qop=${useQop}`, `nc=${nc}`, `cnonce="${cnonce}"`);
-  if (opaque) parts.push(`opaque="${opaque}"`);
-  return `Digest ${parts.join(', ')}`;
+export function toHttpRequest(req: WorkbenchRequest, auth: AuthConfig = req.auth): HttpRequest {
+  return {
+    method: req.method,
+    url: req.url,
+    pathVars: (req.pathVars ?? []).map((p) => ({ key: p.key, value: p.value, enabled: true })),
+    params: req.params.map(rowToKv),
+    headers: req.headers.map(rowToKv),
+    auth: toAuth(auth),
+    body: toBody(req.body),
+    sendBodyOnGet: !!req.sendBodyOnGet
+  };
 }
+
+const DYNAMIC_REF_RE = /\{\{\s*(\$[^{}]+?)\s*\}\}/g;
+
+/**
+ * Variable map for the engine. `{{$guid}}`-style dynamic variables are generated here (one value per
+ * name per send) and handed to Rust as ordinary variables, so Rust has a single interpolation path.
+ */
+function engineVars(request: HttpRequest, vars: Map<string, string>, dynamic = true): Record<string, string> {
+  const out: Record<string, string> = Object.fromEntries(vars);
+  if (!dynamic) return out;
+  for (const m of JSON.stringify([request, Object.values(out)]).matchAll(DYNAMIC_REF_RE)) {
+    const name = m[1].trim();
+    if (name in out) continue;
+    const v = dynamicVar(name);
+    if (v !== undefined) out[name] = v;
+  }
+  return out;
+}
+
+/** What the engine would send for this request (no network). Used for URL preview and cURL export. */
+export async function previewRequest(req: WorkbenchRequest, collectionId: string | null = null): Promise<BuiltRequest> {
+  const request = toHttpRequest(req, effectiveAuth(req, collectionId).auth);
+  return previewHttpRequest(request, engineVars(request, resolveVars(collectionId), false));
+}
+
+const builtBodyText = (b: BuiltRequest | null): string | null => (b && b.body.type === 'text' ? b.body.content : null);
 
 // ---------- Transport ----------
-async function transport(b: BuiltRequest, extraHeaders?: Record<string, string>): Promise<WorkbenchResponse> {
-  const started = performance.now();
-  const headers = { ...b.headers, ...(extraHeaders ?? {}) };
-  let payload: HttpResponsePayload;
-  try {
-    payload = await executeHttpRequest({
-      method: b.method,
-      url: b.url,
-      headers,
-      body: b.body,
-      multipart: b.multipart ?? null,
-      body_file: b.bodyFile ?? null,
-      insecure: !settings.sslVerify,
-      follow_redirects: settings.followRedirects,
-      timeout_ms: settings.timeoutMs
-    });
-  } catch (ipcErr: any) {
-    const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-    if (inTauri) throw ipcErr;
-    // Browser preview fallback (dev only): files are not available here.
-    // browsers refuse GET/HEAD bodies; the desktop transport sends them
-    let body: BodyInit | undefined = b.method === 'GET' || b.method === 'HEAD' ? undefined : (b.body ?? undefined);
-    if (b.multipart) {
-      const fd = new FormData();
-      for (const f of b.multipart) fd.append(f.name, f.value ?? '');
-      body = fd;
-    }
-    const r = await fetch(b.url, { method: b.method, headers, body, redirect: settings.followRedirects ? 'follow' : 'manual' });
-    const text = await r.text();
-    const hs: Record<string, string> = {};
-    r.headers.forEach((v, k) => (hs[k] = v));
-    payload = {
-      status: r.status,
-      status_text: r.statusText || (r.ok ? 'OK' : 'Error'),
-      headers: hs,
-      body: text,
-      elapsed_ms: Math.round(performance.now() - started),
-      size_bytes: new Blob([text]).size,
-      url: r.url
-    };
-  }
+async function transport(request: HttpRequest, vars: Record<string, string>, requestId: string): Promise<WorkbenchResponse> {
+  const r = await sendHttpRequest({
+    requestId,
+    request,
+    vars,
+    settings: { timeoutMs: settings.timeoutMs, verifyTls: settings.sslVerify, followRedirects: settings.followRedirects }
+  });
   return {
-    status: payload.status,
-    statusText: payload.status_text,
-    headers: payload.headers,
-    body: payload.body,
-    elapsedMs: payload.elapsed_ms,
-    sizeBytes: payload.size_bytes,
+    status: r.status,
+    statusText: r.statusText,
+    headers: r.headers,
+    body: r.body,
+    elapsedMs: r.elapsedMs,
+    sizeBytes: r.sizeBytes,
     timestamp: Date.now(),
-    url: payload.url
+    url: r.url
   };
 }
 
@@ -722,7 +674,7 @@ export interface ExecuteResult {
 async function executeRequest(
   input: WorkbenchRequest,
   collectionId: string | null,
-  opts: { iteration?: number; isCancelled?: () => boolean } = {}
+  opts: { iteration?: number; requestId?: string; isCancelled?: () => boolean } = {}
 ): Promise<ExecuteResult> {
   const req = normalizeRequest(clone(input));
   const col = collections.find((c) => c.id === collectionId);
@@ -753,14 +705,14 @@ async function executeRequest(
   const pre = scriptChain(req, col, 'pre');
   if (pre.length) {
     const before = snapshotVars();
-    const unresolved = buildRequest(req, new Map(), authSrc.auth);
+    const unresolved = await previewHttpRequest(toHttpRequest(req, authSrc.auth), {}).catch(() => null);
     const rawUrl = req.url + (req.params.some((p) => p.enabled && p.key) ? '?' + req.params.filter((p) => p.enabled && p.key).map((p) => `${p.key}=${p.value}`).join('&') : '');
     const reqHeaders = req.headers.filter((h) => h.enabled && h.key).map((h) => ({ key: h.key, value: h.value }));
     const out = await runScripts({
       kind: 'pre',
       scripts: pre,
       vars: before,
-      request: { method: req.method, url: rawUrl, headers: reqHeaders, body: unresolved.body, bodyMode: req.body.type },
+      request: { method: req.method, url: rawUrl, headers: reqHeaders, body: builtBodyText(unresolved), bodyMode: req.body.type },
       info,
       envName: env?.name
     });
@@ -776,7 +728,7 @@ async function executeRequest(
         splitUrlParams(req);
       }
       req.headers = out.request.headers.map((h) => ({ id: uid(), enabled: !h.disabled, key: h.key, value: h.value }));
-      if (out.request.body !== unresolved.body && out.request.body != null && (req.body.type === 'json' || req.body.type === 'text' || req.body.type === 'xml')) {
+      if (out.request.body !== builtBodyText(unresolved) && out.request.body != null && (req.body.type === 'json' || req.body.type === 'text' || req.body.type === 'xml')) {
         if (req.body.type === 'json') req.body.rawJson = out.request.body;
         else req.body.rawText = out.request.body;
       }
@@ -802,16 +754,12 @@ async function executeRequest(
   let built: BuiltRequest | null = null;
   let response: WorkbenchResponse;
   try {
-    built = buildRequest(req, vars, authSrc.auth);
-    response = await transport(built);
-    if (built.digest && response.status === 401) {
-      const challenge = Object.entries(response.headers).find(([k]) => k.toLowerCase() === 'www-authenticate')?.[1] ?? '';
-      const h = digestHeader(challenge, built.method, built.url, built.digest.user, built.digest.pass);
-      if (h) response = await transport(built, { Authorization: h });
-    }
+    const httpReq = toHttpRequest(req, authSrc.auth);
+    const sendVars = engineVars(httpReq, vars);
+    built = await previewHttpRequest(httpReq, sendVars);
+    response = await transport(httpReq, sendVars, opts.requestId ?? uid());
   } catch (err: any) {
-    if (err instanceof CancelledError) throw err;
-    const msg = typeof err === 'string' ? err : (err?.message ?? err?.detail ?? JSON.stringify(err));
+    if (err instanceof CancelledError || (err instanceof HttpEngineError && err.kind === 'cancelled')) throw new CancelledError();
     response = {
       status: 0,
       statusText: 'Error',
@@ -820,7 +768,7 @@ async function executeRequest(
       elapsedMs: 0,
       sizeBytes: 0,
       timestamp: Date.now(),
-      error: msg || 'Request failed'
+      error: err instanceof Error && err.message ? err.message : typeof err === 'string' && err ? err : JSON.stringify(err)
     };
   }
   if (opts.isCancelled?.()) throw new CancelledError();
@@ -833,7 +781,7 @@ async function executeRequest(
       kind: 'test',
       scripts: post,
       vars: before,
-      request: { method: req.method, url: built?.url ?? req.url, headers: headersToList(built?.headers ?? {}), body: built?.body ?? null },
+      request: { method: req.method, url: built?.url ?? req.url, headers: (built?.headers ?? []).map((h) => ({ key: h.name, value: h.value })), body: builtBodyText(built) },
       response: {
         code: response.status,
         status: response.statusText,
@@ -865,14 +813,15 @@ function shQuote(s: string) {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-export function toCurl(req: WorkbenchRequest, collectionId: string | null = null): string {
-  const b = buildRequest(req, resolveVars(collectionId), effectiveAuth(req, collectionId).auth);
+export async function toCurl(req: WorkbenchRequest, collectionId: string | null = null): Promise<string> {
+  const b = await previewRequest(req, collectionId);
   const parts = [`curl -X ${b.method} ${shQuote(b.url)}`];
-  for (const [k, v] of Object.entries(b.headers)) parts.push(`  -H ${shQuote(`${k}: ${v}`)}`);
-  if (b.multipart) for (const f of b.multipart) parts.push(`  -F ${shQuote(f.file_path ? `${f.name}=@${f.file_path}` : `${f.name}=${f.value ?? ''}`)}`);
-  else if (b.bodyFile) parts.push(`  --data-binary ${shQuote('@' + b.bodyFile)}`);
-  else if (b.body != null) parts.push(`  --data-raw ${shQuote(b.body)}`);
-  if (b.digest) parts.push(`  --digest -u ${shQuote(`${b.digest.user}:${b.digest.pass}`)}`);
+  for (const h of b.headers) parts.push(`  -H ${shQuote(`${h.name}: ${h.value}`)}`);
+  if (b.body.type === 'multipart')
+    for (const f of b.body.parts) parts.push(`  -F ${shQuote(f.kind.type === 'file' ? `${f.name}=@${f.kind.path}` : `${f.name}=${f.kind.value}`)}`);
+  else if (b.body.type === 'file') parts.push(`  --data-binary ${shQuote('@' + b.body.path)}`);
+  else if (b.body.type === 'text') parts.push(`  --data-raw ${shQuote(b.body.content)}`);
+  if (b.digest) parts.push(`  --digest -u ${shQuote(`${b.digest.username}:${b.digest.password}`)}`);
   if (!settings.sslVerify) parts.push('  --insecure');
   if (settings.followRedirects) parts.push('  -L');
   return parts.join(' \\\n');
@@ -1903,6 +1852,9 @@ export function getWorkbench() {
     // ----- send / cancel -----
     cancel(tab: RequestTab = currentTab()) {
       abortTokens.set(tab.id, (abortTokens.get(tab.id) ?? 0) + 1);
+      // Abort the real in-flight request in the engine (not just the UI).
+      const rid = activeRequestIds.get(tab.id);
+      if (rid) cancelHttpRequest(rid).catch((e) => console.warn('[workbench] cancel failed:', e));
       tab.sending = false;
       tab.response = {
         status: 0,
@@ -1921,16 +1873,19 @@ export function getWorkbench() {
       const token = (abortTokens.get(tab.id) ?? 0) + 1;
       abortTokens.set(tab.id, token);
       const cancelled = () => abortTokens.get(tab.id) !== token;
+      const requestId = uid();
+      activeRequestIds.set(tab.id, requestId);
       tab.sending = true;
       tab.report = null;
       const snapshot = clone(tab.request);
       let result: ExecuteResult;
       try {
-        result = await executeRequest(snapshot, tab.sourceCollectionId, { isCancelled: cancelled });
+        result = await executeRequest(snapshot, tab.sourceCollectionId, { requestId, isCancelled: cancelled });
       } catch (e) {
         if (e instanceof CancelledError) return null;
         throw e;
       } finally {
+        if (activeRequestIds.get(tab.id) === requestId) activeRequestIds.delete(tab.id);
         if (!cancelled()) tab.sending = false;
       }
       if (cancelled()) return null;

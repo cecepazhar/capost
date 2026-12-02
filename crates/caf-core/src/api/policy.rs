@@ -254,17 +254,23 @@ pub const COMMAND_POLICIES: &[CommandPolicy] = &[
         policy: Policy::Session,
         returns_list: false,
     },
-    CommandPolicy {
-        name: "http_execute_request",
-        policy: Policy::Session,
-        returns_list: false,
-    },
-    // HTTP Engine & Domain Storage
+    // HTTP engine
     CommandPolicy {
         name: "http_send_request",
         policy: Policy::Session,
         returns_list: false,
     },
+    CommandPolicy {
+        name: "http_preview_request",
+        policy: Policy::Session,
+        returns_list: false,
+    },
+    CommandPolicy {
+        name: "http_cancel_request",
+        policy: Policy::Session,
+        returns_list: false,
+    },
+    // Domain Storage
     CommandPolicy {
         name: "list_requests",
         policy: Policy::Session,

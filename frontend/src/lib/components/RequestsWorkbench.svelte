@@ -2,7 +2,7 @@
   import {
     getWorkbench,
     METHODS,
-    buildRequest,
+    toHttpRequest,
     toCurl,
     parseCurl,
     splitUrlParams,
@@ -15,6 +15,7 @@
     type WorkbenchRequest,
     type HistoryEntry
   } from '$lib/stores/workbench.svelte';
+  import { previewHttpRequest, type BuiltRequest } from '$lib/api/http';
   import { copyText } from '$lib/utils/clipboard';
   import { showToast } from '$lib/stores/uiNotifications.svelte';
   import { goto } from '$app/navigation';
@@ -166,15 +167,33 @@
     if (last < s.length) out.push({ text: s.slice(last), kind: 'plain' });
     return out;
   });
-  const resolvedUrl = $derived.by(() => {
-    if (!req.url.includes('{{') && !req.url.includes('/:') && !req.params.some((p) => p.enabled && p.key) && authSource.auth.type !== 'apikey')
-      return '';
-    try {
-      return buildRequest(req, vars, authSource.auth).url;
-    } catch {
-      return '';
-    }
+  // The engine (Rust) resolves interpolation / path vars / auth / body; this is only a debounced preview of it.
+  let sentRequest = $state<BuiltRequest | null>(null);
+  let previewError = $state('');
+  let previewSeq = 0;
+  $effect(() => {
+    const request = toHttpRequest(req, authSource.auth);
+    const varsObj = Object.fromEntries(vars);
+    const seq = ++previewSeq;
+    const timer = setTimeout(async () => {
+      try {
+        const built = await previewHttpRequest(request, varsObj);
+        if (seq !== previewSeq) return;
+        sentRequest = built;
+        previewError = '';
+      } catch (e) {
+        if (seq !== previewSeq) return;
+        sentRequest = null;
+        previewError = e instanceof Error ? e.message : String(e);
+      }
+    }, 120);
+    return () => clearTimeout(timer);
   });
+  const resolvedUrl = $derived(
+    sentRequest && (req.url.includes('{{') || req.url.includes('/:') || req.params.some((p) => p.enabled && p.key) || authSource.auth.type === 'apikey')
+      ? sentRequest.url
+      : ''
+  );
 
   function onUrlInput() {
     syncPathVars(req);
@@ -221,13 +240,6 @@
       return JSON.stringify(JSON.parse(resp.body), null, 2);
     } catch {
       return resp.body;
-    }
-  });
-  const sentRequest = $derived.by(() => {
-    try {
-      return buildRequest(req, vars, authSource.auth);
-    } catch {
-      return null;
     }
   });
   const testStats = $derived.by(() => {
@@ -279,6 +291,15 @@
   }
 
   let curlOpen = $state(false);
+  let curlCode = $state('');
+  async function openCurl() {
+    try {
+      curlCode = await toCurl(req, colId);
+      curlOpen = true;
+    } catch (e) {
+      showToast(`cURL export failed: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    }
+  }
   let importOpen = $state(false);
   let importText = $state('');
   let importWarnings = $state<string[]>([]);
@@ -948,7 +969,7 @@
         </div>
         <button
           class="h-7 px-2.5 rounded-md text-[12px] flex items-center gap-1.5 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.06] transition-colors"
-          onclick={() => (curlOpen = true)}
+          onclick={openCurl}
           title="Generate cURL"
         >
           <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M8 9l-4 3 4 3M16 9l4 3-4 3M14 5l-4 14" /></svg>
@@ -1287,27 +1308,29 @@
             <iframe title="Visualizer" class="flex-1 w-full border-0 bg-white dark:bg-[#161616]" sandbox="" srcdoc={visualHtml}></iframe>
           {:else if respPane === 'request'}
             <div class="flex-1 overflow-auto p-3 wb-scroll select-text space-y-3 text-[12px] font-mono">
-              {#if sentRequest}
-                <p><span class="font-bold {METHOD_TEXT[sentRequest.method]}">{sentRequest.method}</span> <span class="break-all">{sentRequest.url}</span></p>
+              {#if previewError}
+                <p class="font-sans text-[12px] text-red-500 select-text">{previewError}</p>
+              {:else if sentRequest}
+                <p><span class="font-bold {METHOD_TEXT[sentRequest.method as HttpMethod]}">{sentRequest.method}</span> <span class="break-all">{sentRequest.url}</span></p>
                 <p class="font-sans text-[11.5px] text-neutral-500">Auth: {authSource.auth.type}{authSource.from !== 'request' ? ` (inherited from ${authFromLabel(authSource.from)})` : ''}</p>
                 <table class="w-full">
                   <tbody>
-                    {#each Object.entries(sentRequest.headers) as [k, v] (k)}
+                    {#each sentRequest.headers as h, i (i)}
                       <tr class="border-b border-neutral-100 dark:border-neutral-800/60 align-top">
-                        <td class="py-1 pr-4 text-neutral-500 whitespace-nowrap">{k}</td>
-                        <td class="py-1 break-all">{v}</td>
+                        <td class="py-1 pr-4 text-neutral-500 whitespace-nowrap">{h.name}</td>
+                        <td class="py-1 break-all">{h.value}</td>
                       </tr>
                     {/each}
                   </tbody>
                 </table>
-                {#if sentRequest.multipart}
-                  {#each sentRequest.multipart as f, i (i)}
-                    <p><span class="text-neutral-500">{f.name}</span> = {f.file_path ? `@${f.file_path}` : f.value}</p>
+                {#if sentRequest.body.type === 'multipart'}
+                  {#each sentRequest.body.parts as f, i (i)}
+                    <p><span class="text-neutral-500">{f.name}</span> = {f.kind.type === 'file' ? `@${f.kind.path}` : f.kind.value}</p>
                   {/each}
-                {:else if sentRequest.bodyFile}
-                  <p class="text-neutral-500">Body file: {sentRequest.bodyFile}</p>
-                {:else if sentRequest.body}
-                  <pre class="whitespace-pre-wrap break-all rounded-lg bg-neutral-50 dark:bg-white/[0.03] p-3">{sentRequest.body.length > 50000 ? sentRequest.body.slice(0, 50000) + '…' : sentRequest.body}</pre>
+                {:else if sentRequest.body.type === 'file'}
+                  <p class="text-neutral-500">Body file: {sentRequest.body.path}</p>
+                {:else if sentRequest.body.type === 'text'}
+                  <pre class="whitespace-pre-wrap break-all rounded-lg bg-neutral-50 dark:bg-white/[0.03] p-3">{sentRequest.body.content.length > 50000 ? sentRequest.body.content.slice(0, 50000) + '…' : sentRequest.body.content}</pre>
                 {/if}
                 <p class="font-sans text-[11px] text-neutral-400">Preview with current variables; pre-request scripts may change the request when it is sent.</p>
               {/if}
@@ -1420,7 +1443,6 @@
 {/if}
 
 {#if curlOpen}
-  {@const code = toCurl(req, colId)}
   <div class="wb-overlay" role="presentation" onclick={(e) => e.target === e.currentTarget && (curlOpen = false)} onkeydown={(e) => e.key === 'Escape' && (curlOpen = false)}>
     <div class="wb-modal w-[min(720px,92vw)]">
       <div class="flex items-center justify-between px-4 py-3 border-b border-neutral-200 dark:border-neutral-800">
@@ -1429,14 +1451,14 @@
           <button
             class="wb-btn"
             onclick={async () => {
-              await copyText(code);
+              await copyText(curlCode);
               showToast('cURL copied', 'success');
             }}>Copy</button
           >
           <button class="wb-btn" onclick={() => (curlOpen = false)}>Close</button>
         </div>
       </div>
-      <div class="h-[50vh]"><CodeEditor value={code} readonly wrap /></div>
+      <div class="h-[50vh]"><CodeEditor value={curlCode} readonly wrap /></div>
     </div>
   </div>
 {/if}

@@ -306,46 +306,32 @@ pub async fn set_performance_prefs(prefs: prefs::PerformancePrefs) -> Result<(),
     run_blocking(move || prefs::save_performance_prefs(&prefs)).await
 }
 
-// HTTP Workbench
-#[tauri::command]
-pub async fn http_execute_request(
-    payload: caf_core::http::HttpRequestPayload,
-) -> Result<caf_core::http::HttpResponsePayload, CafError> {
-    caf_core::http::execute_workbench_request(payload).await
-}
-
-async fn record_request_history(
-    method: &str,
-    url: &str,
-    resp: &caf_core::http_engine::HttpResponsePayload,
-) {
-    let method = method.to_string();
-    let url = url.to_string();
-    let resp = resp.clone();
-    let _ = run_blocking(move || {
-        let _ = caf_core::schema::record_history(
-            &method,
-            &url,
-            resp.status_code,
-            resp.latency_ms,
-            resp.size_bytes,
-        );
-        Ok(())
-    })
-    .await;
-}
-
-// HTTP Engine & Domain Storage Commands
+// HTTP engine: one structured-request command + preview + cancel (see caf_core::http_engine)
 #[tauri::command]
 pub async fn http_send_request(
-    payload: caf_core::http_engine::HttpRequestPayload,
-) -> Result<caf_core::http_engine::HttpResponsePayload, CafError> {
-    let (method, url) = (payload.method.as_str().to_string(), payload.url.clone());
-    let resp = caf_core::http_engine::execute_request(payload).await?;
-    record_request_history(&method, &url, &resp).await;
-    Ok(resp)
+    payload: caf_core::http_engine::SendRequest,
+) -> Result<caf_core::http_engine::HttpResponse, caf_core::http_engine::HttpError> {
+    caf_core::http_engine::send_request(payload).await
 }
 
+/// Resolve a request exactly as `http_send_request` would, without sending it (cURL export, preview).
+#[tauri::command]
+pub async fn http_preview_request(
+    request: caf_core::http_engine::HttpRequest,
+    vars: std::collections::HashMap<String, String>,
+) -> Result<caf_core::http_engine::BuiltRequest, caf_core::http_engine::HttpError> {
+    caf_core::http_engine::build_request(&request, &vars)
+}
+
+/// Abort an in-flight `http_send_request`. Returns whether the id was in flight.
+#[tauri::command]
+pub async fn http_cancel_request(
+    request_id: String,
+) -> Result<bool, caf_core::http_engine::HttpError> {
+    Ok(caf_core::http_engine::cancel_request(&request_id))
+}
+
+// Domain Storage Commands
 #[tauri::command]
 pub async fn list_requests(
     collection_id: Option<String>,
