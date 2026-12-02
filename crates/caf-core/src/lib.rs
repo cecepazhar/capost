@@ -49,6 +49,7 @@ pub mod secret;
 pub mod session;
 pub mod vault;
 pub mod visibility;
+pub mod workspace;
 
 pub use error::CafError;
 
