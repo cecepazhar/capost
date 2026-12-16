@@ -49,6 +49,17 @@ pub async fn window_start_dragging(#[allow(unused_variables)] window: tauri::Win
     let _ = window.start_dragging();
 }
 
+// Splash commands: frontend jendela utama melaporkan kesiapan dan langkah boot ke kartu splash.
+#[tauri::command]
+pub async fn splash_ready(app: tauri::AppHandle) {
+    crate::splash::ready(&app);
+}
+
+#[tauri::command]
+pub async fn splash_step(app: tauri::AppHandle, text: String, pct: Option<f64>) {
+    crate::splash::step(&app, &text, pct);
+}
+
 // Vault commands
 #[tauri::command]
 pub async fn is_vault_initialized() -> Result<bool, CafError> {

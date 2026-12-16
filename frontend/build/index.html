@@ -49,26 +49,29 @@
       #boot-splash .bs-bar { height: 100%; width: 0%; border-radius: 4px; background: linear-gradient(90deg, #0ea5e9, #7dd3fc); transition: width 180ms ease-out; }
       #boot-splash .bs-step { min-height: 16px; font-size: 11.5px; color: #737373; }
       #boot-splash .bs-by { position: absolute; bottom: 22px; font-size: 11px; color: #737373; }
+      #boot-splash .bs-by span { display: block; }
+      #boot-splash.has-frame > :not(iframe) { display: none; }
+      #boot-splash iframe { max-width: 100%; max-height: 100%; border: 0; background: transparent; }
       @keyframes bs-breathe { 0%, 100% { transform: scale(1); opacity: .32; } 50% { transform: scale(1.28); opacity: .04; } }
       @media (prefers-reduced-motion: reduce) { #boot-splash .bs-ring { animation: none; opacity: .14; } }
     </style>
-    <link href="/_app/immutable/entry/start.Dvjt_kJC.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/CwFjEVqG.js" rel="modulepreload">
+    <link href="/_app/immutable/entry/start.BrXS4Iog.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/Dw5Y256z.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/Dj1WvSnv.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/DK3Fl9T5.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/mDXCP1xi.js" rel="modulepreload">
-		<link href="/_app/immutable/entry/app.OA8M9IN2.js" rel="modulepreload">
+		<link href="/_app/immutable/entry/app.DgnjMJgb.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/CgjVik3k.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/D97eqSzU.js" rel="modulepreload">
-		<link href="/_app/immutable/nodes/0.CwRKWLPa.js" rel="modulepreload">
+		<link href="/_app/immutable/nodes/0.C61Skx6u.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/DdGQZo5E.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/Bb6euwbZ.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/UO7G7nv8.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/NBp7x53n.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/Be7fXTkg.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/DPku7FeV.js" rel="modulepreload">
 		<link href="/_app/immutable/chunks/D0UJLWJt.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/2a7JfY8W.js" rel="modulepreload">
-		<link href="/_app/immutable/chunks/C2HvxJZG.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/CBBMiWbO.js" rel="modulepreload">
+		<link href="/_app/immutable/chunks/BDg-6y4m.js" rel="modulepreload">
 		
 		<link href="/_app/immutable/assets/LicenseActivation.fXSWue7C.css" rel="stylesheet">
 		<link href="/_app/immutable/assets/0.DAdrwGkB.css" rel="stylesheet">
@@ -104,11 +107,14 @@
       </div>
       <div class="bs-track"><div class="bs-bar" id="boot-bar"></div></div>
       <div class="bs-step" id="boot-step">Starting…</div>
-      <div class="bs-by" id="boot-by">by Cecep Azhar · Fathforce</div>
+      <div class="bs-by"><span>Cecep Azhar - Founder Fathforce Studio</span><span>www.fathforce.com</span></div>
     </div>
     <script>
-      // Progress creeps toward 90% on its own; the app reports real steps through
-      // __capostBoot.step() and finishes with __capostBoot.done(). Hard cap: 3 s.
+      // Dua mode:
+      //   - window  : kartu ada di jendela splash native (caf-app/src/splash.rs). Overlay polos
+      //               ini hanya menutupi halaman bila jendela utama terpaksa tampil lebih awal.
+      //   - overlay : bila jendela splash gagal dibuat, splash.html tampil sebagai iframe di sini.
+      // Langkah boot tetap diteruskan lewat __capostBoot.step() ke kartu mana pun yang aktif.
       (function () {
         var bar = document.getElementById('boot-bar');
         var label = document.getElementById('boot-step');
@@ -119,9 +125,28 @@
         } catch (e) {}
         if (lang === 'id') {
           document.getElementById('boot-sub').textContent = 'Studio API zero-knowledge';
-          document.getElementById('boot-by').textContent = 'oleh Cecep Azhar · Fathforce';
           label.textContent = 'Memulai…';
         }
+
+        var cfg = window.__CAPOST_SPLASH__ || {
+          mode: 'overlay', minMs: 3000, maxMs: 5000, enabled: true, width: 616, height: 396,
+          query: 'mode=overlay&name=CAPost&brand=%2338bdf8&pad=28&radius=20'
+        };
+        var frame = null;
+        if (cfg.enabled && cfg.mode === 'overlay' && splash) {
+          frame = document.createElement('iframe');
+          frame.title = 'Splash';
+          frame.width = String(cfg.width);
+          frame.height = String(cfg.height);
+          frame.src = 'splash.html?' + cfg.query;
+          splash.appendChild(frame);
+          splash.classList.add('has-frame');
+        }
+        function card() {
+          try { return frame && frame.contentWindow && frame.contentWindow.cafSplash; }
+          catch (e) { return null; }
+        }
+
         var pct = 0, finished = false;
         function set(p) { pct = Math.max(pct, Math.min(100, p)); if (bar) bar.style.width = pct + '%'; }
         var timer = setInterval(function () { if (pct < 90) set(pct + Math.max(0.6, (90 - pct) * 0.06)); }, 60);
@@ -130,32 +155,41 @@
           finished = true;
           clearInterval(timer);
           set(100);
+          var c = card();
+          if (c) c.done();
           setTimeout(function () {
             if (splash) splash.classList.add('is-done');
             setTimeout(function () { if (splash && splash.parentNode) splash.parentNode.removeChild(splash); }, 320);
-          }, 140);
+          }, c ? 220 : 140);
         }
         window.__capostBoot = {
           start: performance.now(),
           lang: lang,
-          step: function (text, p) { if (label && text) label.textContent = text; if (typeof p === 'number') set(p); },
+          config: cfg,
+          step: function (text, p) {
+            if (label && text) label.textContent = text;
+            if (typeof p === 'number') set(p);
+            var c = card();
+            if (c) c.step(text, p);
+          },
           done: done
         };
-        setTimeout(done, 3000);
+        // Batas keras: jangan pernah menahan pengguna lebih lama dari max_ms (+ jeda kecil).
+        setTimeout(done, (cfg.maxMs || 5000) + 800);
       })();
     </script>
     <div style="display: contents">
 			<script>
 				{
-					__sveltekit_64kwtb = {
+					__sveltekit_11wqupd = {
 						base: ""
 					};
 
 					const element = document.currentScript.parentElement;
 
 					Promise.all([
-						import("/_app/immutable/entry/start.Dvjt_kJC.js"),
-						import("/_app/immutable/entry/app.OA8M9IN2.js")
+						import("/_app/immutable/entry/start.BrXS4Iog.js"),
+						import("/_app/immutable/entry/app.DgnjMJgb.js")
 					]).then(([kit, app]) => {
 						kit.start(app, element);
 					});

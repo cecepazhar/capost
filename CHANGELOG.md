@@ -2,6 +2,14 @@
 
 All notable changes to CAPost will be documented in this file.
 
+## [1.0.10] - 2026-12-16
+### Added
+- CAFramework-style native splash window: breathing-ring icon, version badge, progress bar, and the exact `Cecep Azhar - Founder Fathforce Studio` / `www.fathforce.com` footer.
+- Boot steps are forwarded to the native splash; the in-page splash remains as an iframe overlay fallback.
+
+### Changed
+- Bumped version to 1.0.10 across workspace, Tauri config, frontend and docs.
+
 ## [0.1.0-dev] - 2026-10-04
 ### Added
 - Multi-profile architecture with RBAC permissions and PIN unlock.

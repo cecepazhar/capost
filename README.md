@@ -1,5 +1,7 @@
 # CAPost
 
+[![Version](https://img.shields.io/badge/version-1.0.10-38bdf8)](https://github.com/cecepazhar/capost/releases/tag/v1.0.10)
+
 Modern, sync-ready, multi-profile application starter framework for Desktop (Linux, macOS, Windows) and Mobile (Android).
 
 Built with **Rust (Edition 2024)**, **Tauri v2**, **SQLCipher (Argon2id)**, **Svelte 5 Runes**, and **Tailwind CSS v4**.

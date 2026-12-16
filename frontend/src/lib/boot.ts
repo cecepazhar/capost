@@ -1,11 +1,33 @@
-// Drives the boot splash defined inline in app.html. The splash stays up while the app warms
-// up (at least MIN_MS so it never flickers, never more than MAX_MS — app.html enforces the cap
-// on its own too, so a stuck promise can never keep the user waiting).
+// Drives the boot splash defined in app.html. Desktop uses the native splash window and
+// forwards steps via `splash_step`; if that window fails, app.html falls back to the iframe
+// overlay and the same steps go straight to its card. The built-in cap still applies.
 
-const MIN_MS = 1000;
-const MAX_MS = 2800;
+import { invoke } from '@tauri-apps/api/core';
 
-type BootApi = { start: number; lang?: string; step: (text: string, pct?: number) => void; done: () => void };
+const FALLBACK_MIN_MS = 1000;
+const FALLBACK_MAX_MS = 2800;
+
+type SplashMode = 'window' | 'overlay';
+type BootConfig = {
+  mode: SplashMode;
+  minMs: number;
+  maxMs: number;
+  enabled: boolean;
+};
+const DEFAULT_CONFIG: BootConfig = {
+  mode: 'overlay',
+  minMs: 3000,
+  maxMs: 5000,
+  enabled: true
+};
+
+type BootApi = {
+  start: number;
+  lang?: string;
+  config?: BootConfig;
+  step: (text: string, pct?: number) => void;
+  done: () => void;
+};
 
 // The splash runs before i18n is loaded, so its few lines are kept here.
 const STEPS = {
@@ -51,8 +73,30 @@ export async function finishBoot(): Promise<void> {
   const boot = api();
   if (!boot || finished) return;
   finished = true;
-  await Promise.race([warmUp(boot.step, boot.lang), sleep(MAX_MS)]);
+
+  const cfg = boot.config ?? DEFAULT_CONFIG;
+  const windowMode = cfg.mode === 'window';
+  // Serialize the IPC calls so step labels never arrive out of order.
+  let chain: Promise<unknown> = Promise.resolve();
+  const step = (text: string, pct?: number) => {
+    if (windowMode) {
+      chain = chain.then(() => invoke('splash_step', { text, pct })).catch(() => {});
+    } else {
+      boot.step(text, pct);
+    }
+  };
+
+  await Promise.race([warmUp(step, boot.lang), sleep(cfg.maxMs || FALLBACK_MAX_MS)]);
+
+  if (windowMode) {
+    // Rust holds the splash until minMs, then shows the main window.
+    boot.done();
+    await chain;
+    await invoke('splash_ready').catch(() => {});
+    return;
+  }
+  const minMs = cfg.enabled ? cfg.minMs : FALLBACK_MIN_MS;
   const elapsed = performance.now() - boot.start;
-  if (elapsed < MIN_MS) await sleep(MIN_MS - elapsed);
+  if (elapsed < minMs) await sleep(minMs - elapsed);
   boot.done();
 }
